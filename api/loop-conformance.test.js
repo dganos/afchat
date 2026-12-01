@@ -1,6 +1,6 @@
 // Loop-conformance test (app side).
 //
-// Replays the shared scenarios in packages/gemma4-qa/loop-conformance-scenarios.json
+// Replays the shared scenarios in packages/aristo-agent/loop-conformance-scenarios.json
 // through the APP agent loop (streamChatResponse) with streamOneOllamaTurn and the
 // tools mocked, and asserts the recovery-nudge sequence matches the spec — the SAME
 // spec the lab asserts (afchat_lab/tests/test_loop_conformance.py). Together they
@@ -17,8 +17,8 @@ const path = require('path')
 const assert = require('assert')
 
 const ROOT = path.resolve(__dirname, '..')
-const PKG = JSON.parse(fs.readFileSync(path.join(ROOT, 'packages/gemma4-qa/package.json'), 'utf-8'))
-const SPEC = JSON.parse(fs.readFileSync(path.join(ROOT, 'packages/gemma4-qa/loop-conformance-scenarios.json'), 'utf-8'))
+const PKG = JSON.parse(fs.readFileSync(path.join(ROOT, 'packages/aristo-agent/package.json'), 'utf-8'))
+const SPEC = JSON.parse(fs.readFileSync(path.join(ROOT, 'packages/aristo-agent/loop-conformance-scenarios.json'), 'utf-8'))
 
 // Pull isRefusal + streamChatResponse out of chat.js (avoids the require side-effects).
 const src = fs.readFileSync(path.join(ROOT, 'api/chat.js'), 'utf-8')

@@ -7,7 +7,7 @@ question-answering over documents (QA-over-docs).**
 >
 > The agent — model, system prompt, tool contracts, and **every runtime knob**
 > (`max_steps`, `max_tool_result_chars`, `num_predict`, `temperature`,
-> `context_length`) — is defined **once**, in `packages/gemma4-qa/package.json`,
+> `context_length`) — is defined **once**, in `packages/aristo-agent/package.json`,
 > and loaded by both the lab and the Aristo app. The lab exists to predict how
 > Aristo will behave; any lab-side deviation makes its results worthless.
 >
@@ -146,7 +146,7 @@ so it works offline.
 
 - The context window (`num_ctx`) and every other agent knob (`max_steps`,
   `max_tool_result_chars`, `num_predict`, `temperature`) come from the shared agent
-  package (`packages/gemma4-qa/package.json`) — never from a lab config. See the
+  package (`packages/aristo-agent/package.json`) — never from a lab config. See the
   SAME AGENT rule above.
 - **Known finding:** some models (e.g. nemotron-4b) emit tool calls as *raw text*
   instead of the API's structured `tool_calls`, so the harness can't execute them and

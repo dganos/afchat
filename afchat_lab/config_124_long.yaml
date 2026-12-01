@@ -13,7 +13,7 @@ paths:
 # window — is defined entirely by this package, the single source of truth shared
 # with the Aristo app. This config only supplies the test ENVIRONMENT (corpus,
 # testset, judge, backend, and which models to run).
-package: ../packages/gemma4-qa
+package: ../packages/aristo-agent
 
 # Runtime backend: Ollama, native /api/chat exactly as Aristo does.
 ollama:

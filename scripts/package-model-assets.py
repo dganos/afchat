@@ -102,7 +102,7 @@ def finalize(out: Path) -> None:
 
 
 def main() -> None:
-    pkg = json.loads((ROOT / "packages" / "gemma4-qa" / "package.json").read_text())
+    pkg = json.loads((ROOT / "packages" / "aristo-agent" / "package.json").read_text())
     embed_id = (pkg.get("embed_model") or {}).get("id")
     wanted = sys.argv[1:] or pkg.get("agentic_models", [])
     print(f"store: {MODELS_DIR}")

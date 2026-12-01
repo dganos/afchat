@@ -19,7 +19,7 @@ a cosmetic throttle, not a hardware metric).
 
 Usage:
     python3 bench_aristo_tps.py                         # auto-finds the agent package
-    python3 bench_aristo_tps.py --package /path/to/packages/gemma4-qa
+    python3 bench_aristo_tps.py --package /path/to/packages/aristo-agent
     python3 bench_aristo_tps.py --model gemma-4-e4b:latest --num-ctx 32768
     python3 bench_aristo_tps.py --out aristo_tps.jsonl  # append a line per machine
 
@@ -102,8 +102,8 @@ def load_package(explicit):
     if explicit:
         candidates.append(Path(explicit))
     here = Path(__file__).resolve().parent
-    candidates += [here / "../../packages/gemma4-qa", here / "../packages/gemma4-qa",
-                   Path.cwd() / "packages/gemma4-qa"]
+    candidates += [here / "../../packages/aristo-agent", here / "../packages/aristo-agent",
+                   Path.cwd() / "packages/aristo-agent"]
     for base in candidates:
         pkg = base / "package.json"
         if pkg.exists():

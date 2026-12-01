@@ -1,6 +1,6 @@
 """Loop-conformance test (lab side).
 
-Replays the shared scenarios in packages/gemma4-qa/loop-conformance-scenarios.json
+Replays the shared scenarios in packages/aristo-agent/loop-conformance-scenarios.json
 through the LAB agent loop (answer_question_ollama) with the Ollama chat call and the
 tool dispatch mocked, and asserts the recovery-nudge sequence matches the spec.
 
@@ -23,7 +23,7 @@ import harness.agent as agent
 from harness.package import load_package
 
 LAB = Path(__file__).resolve().parent.parent
-PKG = load_package(LAB.parent / "packages" / "gemma4-qa")
+PKG = load_package(LAB.parent / "packages" / "aristo-agent")
 SPEC = json.loads((PKG.dir / "loop-conformance-scenarios.json").read_text())
 
 

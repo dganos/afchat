@@ -18,7 +18,7 @@ telemetry.
   question wording in Hebrew finding a value labeled in English. The index is
   built explicitly from the Documents panel (with progress) and invalidates
   automatically when documents change.
-- **The agent package** (`packages/gemma4-qa/`) is the single source of truth
+- **The agent package** (`packages/aristo-agent/`) is the single source of truth
   for everything the agent *is*: model, system prompt, tool contracts, runtime
   knobs, and error-recovery policy. The app and the benchmark lab
   (`afchat_lab/`) both load the same package, so lab results predict
@@ -39,7 +39,7 @@ targets, validation per `afchat_lab/Z4-VALIDATION.md`).
 | `main.js`, `preload.js` | Electron shell; spawns the bundled Ollama on a private port |
 | `api/chat.js` | The API server (port 3001): agent loop, tools, embeddings, model management |
 | `app/`, `components/` | Next.js UI (chat, documents panel, settings, model picker) |
-| `packages/gemma4-qa/` | **The agent package** — model id, prompts, tools, runtime + recovery policy |
+| `packages/aristo-agent/` | **The agent package** — model id, prompts, tools, runtime + recovery policy |
 | `resources/` | Runtime resources: `documents/`, `models/` (Ollama store), `ollama/` (runtime) |
 | `afchat_lab/` | Benchmark lab: 50Q document-QA benchmark, judge, candidate models, RAG experiments |
 | `scripts/` | Build + release tooling (see Releasing below) |
@@ -96,7 +96,7 @@ window.
 
 ### Changing the model / prompt / tools
 
-Edit **the agent package** (`packages/gemma4-qa/package.json` +
+Edit **the agent package** (`packages/aristo-agent/package.json` +
 `system_prompt.md`) — never the app code. The package also carries the
 error-recovery policy (empty-turn nudge, refusal-pointer nudge, max-steps
 final answer) shared verbatim with the lab; cross-runtime conformance tests
@@ -157,7 +157,7 @@ greyed with a download hint). Details: [RELEASE-ASSETS.md](RELEASE-ASSETS.md).
 
 - [ ] Run the 50Q on the target hardware per
       [afchat_lab/Z4-VALIDATION.md](afchat_lab/Z4-VALIDATION.md) (bar: ≥ 89–91%).
-- [ ] Set `model.id` in `packages/gemma4-qa/package.json` to the winner.
+- [ ] Set `model.id` in `packages/aristo-agent/package.json` to the winner.
 - [ ] Re-run steps 1–4.
 
 ## Troubleshooting

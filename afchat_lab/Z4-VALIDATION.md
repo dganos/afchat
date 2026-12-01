@@ -54,7 +54,7 @@ e4b scored 91.0 twice in a row; that's the standard).
 
 ## Promotion
 
-Winner ≥ the bar → in `packages/gemma4-qa/package.json` set `model.id` (and
+Winner ≥ the bar → in `packages/aristo-agent/package.json` set `model.id` (and
 `label`) to it, keep the loser in `agentic_models` (or drop it to save 16–19 GB
 of bundle), rebuild the Windows bundle (`build-windows-on-windows.ps1` — it now
 stage-checks every `agentic_models` entry), and re-run the app smoke: greeting,

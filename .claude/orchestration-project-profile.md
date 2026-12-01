@@ -16,7 +16,7 @@
 | Field | Value |
 |---|---|
 | People | Dgani (owner of every task unless a charter says otherwise) |
-| Repo | `dganos/afchat`. `api/` (API server + agent loop), `app/` + `components/` (Next.js UI), `packages/gemma4-qa/` (the agent package — SAME AGENT rule: agent behavior is tuned only there), `afchat_lab/` (benchmark lab), `scripts/` (build/release) |
+| Repo | `dganos/afchat`. `api/` (API server + agent loop), `app/` + `components/` (Next.js UI), `packages/aristo-agent/` (the agent package — SAME AGENT rule: agent behavior is tuned only there), `afchat_lab/` (benchmark lab), `scripts/` (build/release) |
 | Repo rules | Cloud sessions develop on their assigned `claude/` branch and push only there. No PR unless the owner asks. Never force push. Never commit `resources/models/`, `resources/ollama/` or build output |
 | Machines | The owner's Windows dev box and target machines run the real app with the bundled Ollama. Cloud sessions have Node but **no Ollama and no models**: anything that needs the real model is verified on the owner's machine, or against a mocked Ollama stream, and the report says which |
 | Model starting split | Code: the strongest model, high effort. Review: strong, medium–high. Mechanical work: cheap, low |

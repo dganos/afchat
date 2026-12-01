@@ -1,7 +1,7 @@
 {
   "name": "qwen3-30b-a3b",
   "description": "Lab candidate: qwen3:30b-a3b (official registry, MoE 30B/3B, Q4_K_M ~19GB) under the production agentic contract. A5000/Z4 production candidate — needs 24GB VRAM; NOT runnable on the 16GB M1.",
-  "extends": "../../../packages/gemma4-qa",
+  "extends": "../../../packages/aristo-agent",
   "model": {
     "id": "qwen3:30b-a3b",
     "label": "qwen3-30b-a3b",

@@ -3,8 +3,8 @@
 // The SAME package folder is loaded by afchat_lab (Python) and by this app; neither
 // holds the prompt, tool descriptions, or runtime knobs internally.
 //
-//   packages/gemma4-qa/package.json     — model, runtime, tools[{name,description,parameters}]
-//   packages/gemma4-qa/system_prompt.md — the system prompt text
+//   packages/aristo-agent/package.json     — model, runtime, tools[{name,description,parameters}]
+//   packages/aristo-agent/system_prompt.md — the system prompt text
 //
 // loadPackage() returns the package object with `.system_prompt` and a
 // `.toolAllowlist` convenience.

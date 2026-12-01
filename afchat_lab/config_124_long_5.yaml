@@ -9,7 +9,7 @@ paths:
   results_dir: results_124_long_5
 
 # The AGENT comes entirely from the shared package (SAME AGENT as Aristo).
-package: ../packages/gemma4-qa
+package: ../packages/aristo-agent
 
 # Runtime backend: Ollama, native /api/chat exactly as Aristo does.
 ollama:

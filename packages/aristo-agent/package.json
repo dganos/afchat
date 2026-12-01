@@ -1,5 +1,5 @@
 {
-  "name": "gemma4-qa",
+  "name": "aristo-agent",
   "version": 13,
   "description": "QA over a document corpus. The model is not handed the documents — it must use read-only filesystem tools to find and read the right passage, then answer grounded in the text. Single source of truth for both afchat_lab (Python) and the Aristo app (JS): both load this package and supply only the tool implementations for their runtime.",
   "model": {
@@ -7,12 +7,18 @@
     "label": "gemma-4-e4b",
     "context_length": 32768
   },
-  "_comment_agentic_models": "THE model menu: exactly what the end user sees and chooses from, installed or not (the app shows uninstalled entries greyed with a download hint — models ship as STANDALONE GitHub release assets, one zip per model, built by scripts/package-model-assets.py; the Aristo installer contains NO chat models). Validation state: gemma-4-e4b = production 91%; qwen3:30b-a3b + gemma4:26b-a4b-it-qat = A5000/Z4 candidates pending the 50Q (afchat_lab/Z4-VALIDATION.md).",
+  "_comment_agentic_models": "THE model menu: exactly what the end user sees and chooses from, installed or not (the app shows uninstalled entries greyed with a download hint — models ship as STANDALONE GitHub release assets, one zip per model, built by scripts/package-model-assets.py; the Aristo installer contains NO chat models). Validation state: gemma-4-e4b = production 91%; qwen3:30b-a3b + gemma4:26b-a4b-it-qat + qwen3.8:27b (dense, ~16.5 GB Q4, 24 GB-GPU target) = A5000/Z4 candidates pending the 50Q (afchat_lab/Z4-VALIDATION.md).",
   "agentic_models": [
     "gemma-4-e4b:latest",
     "qwen3:30b-a3b",
-    "gemma4:26b-a4b-it-qat"
+    "gemma4:26b-a4b-it-qat",
+    "qwen3.8:27b"
   ],
+  "_comment_gpu_model": "Startup override for GPU machines: if an NVIDIA GPU with at least min_vram_gb of VRAM is detected (nvidia-smi) AND this model is installed, Aristo starts with it instead of model.id. Otherwise model.id stays the default. 22 GB threshold = a 24 GB card (nvidia-smi reports slightly under the nominal size) — qwen3.8:27b Q4_K_M is ~16.5 GB, leaving room for the 32k KV cache.",
+  "gpu_model": {
+    "id": "qwen3.8:27b",
+    "min_vram_gb": 22
+  },
   "_comment_embed_model": "Local embedding model for the semantic-retrieval supplement in search_content (rescues cross-language term-mismatch cases grep misses). Open, on-device via the bundled Ollama. Declared here — NOT hardcoded in the loop code — so lab and app read the SAME id/knobs and the bundle build can verify it is staged. A second model the bundle MUST ship alongside model.id.",
   "embed_model": {
     "id": "bge-m3",

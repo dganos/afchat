@@ -1,7 +1,7 @@
 {
   "name": "ling-mini-2.0",
-  "description": "Lab candidate: Ling-mini-2.0 (bailingmoe2, 16B total / ~1.4B active) at Q4_K_M, under the production gemma4-qa agent contract (prompt/tools/runtime/retrieval supplements inherited). Small-total MoE fit test for the 16GB no-GPU target.",
-  "extends": "../../../packages/gemma4-qa",
+  "description": "Lab candidate: Ling-mini-2.0 (bailingmoe2, 16B total / ~1.4B active) at Q4_K_M, under the production aristo-agent contract (prompt/tools/runtime/retrieval supplements inherited). Small-total MoE fit test for the 16GB no-GPU target.",
+  "extends": "../../../packages/aristo-agent",
   "model": {
     "id": "hf.co/bartowski/inclusionAI_Ling-mini-2.0-GGUF:Q4_K_M",
     "label": "ling-mini-2.0",

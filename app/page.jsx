@@ -46,6 +46,17 @@ function loadSettings() {
   } catch { return DEFAULT_SETTINGS }
 }
 
+// One line on why the startup model was chosen: GPU found (and big enough) or not.
+function StartupModelReason({ pick }) {
+  if (!pick) return null
+  const gpu = pick.gpu
+  let text
+  if (pick.reason === 'gpu') text = <>זוהה GPU — עלה מודל ה-GPU (<bdi dir="ltr">{gpu.name}, {gpu.vramGB} GB</bdi>)</>
+  else if (gpu) text = <>זוהה GPU — המודל הרגיל נבחר (<bdi dir="ltr">{gpu.name}, {gpu.vramGB} GB</bdi>)</>
+  else text = 'לא זוהה GPU — רץ על המעבד'
+  return <p className="text-xs text-muted-foreground" dir="rtl">{text}</p>
+}
+
 function ChatPage() {
   const [settings, setSettings] = useState(DEFAULT_SETTINGS)
   const [settingsOpen, setSettingsOpen] = useState(false)
@@ -133,12 +144,16 @@ function ChatPage() {
   // fast (no cold model load mid-chat).
   const [modelReady, setModelReady] = useState(false)
   const [modelError, setModelError] = useState(null)
+  // Which model the API chose at startup, and why (GPU detected or not) — shown
+  // on the loading screen and the welcome screen.
+  const [startupModel, setStartupModel] = useState(null)
   useEffect(() => {
     let stopped = false
     const poll = async () => {
       try {
         const r = await fetch('http://localhost:3001/ready')
         const data = await r.json()
+        if (data.model && !stopped) setStartupModel({ model: data.model, pick: data.pick || null })
         if (data.ready) { if (!stopped) { setModelReady(true); setModelError(null) }; return }
         if (data.error && !stopped) setModelError(data.error)  // surface warm-up failure (e.g. low memory)
       } catch { /* API not up yet */ }
@@ -352,7 +367,13 @@ function ChatPage() {
               ) : (
                 <>
                   <HelicopterLoader className="h-16 w-16 text-muted-foreground" />
-                  <p className="text-lg font-medium text-foreground">טוען את המודל…</p>
+                  <p className="text-lg font-medium text-foreground" dir="rtl">טוען את המודל…</p>
+                  {startupModel && (
+                    <p className="text-base font-medium text-foreground" dir="ltr">
+                      <bdi>{startupModel.model}</bdi>
+                    </p>
+                  )}
+                  {startupModel && <StartupModelReason pick={startupModel.pick} />}
                   <p className="text-sm text-muted-foreground">רגע אחד — מחמם את המודל בזיכרון (קורה פעם אחת בהפעלה)</p>
                 </>
               )}
@@ -370,6 +391,15 @@ function ChatPage() {
               />
               <p className="text-lg font-medium text-foreground">שאל אותי כל דבר על המסמכים שלך</p>
               <p className="text-sm text-muted-foreground">אחפש ואקרא בהם כדי למצוא את התשובה</p>
+              {startupModel && (
+                <div className="flex flex-col items-center gap-1 mt-2">
+                  <p className="text-xs text-muted-foreground" dir="rtl">עלה עם המודל:</p>
+                  <p className="text-sm font-medium text-foreground" dir="ltr">
+                    <bdi>{startupModel.model}</bdi>
+                  </p>
+                  <StartupModelReason pick={startupModel.pick} />
+                </div>
+              )}
             </div>
           )}
 

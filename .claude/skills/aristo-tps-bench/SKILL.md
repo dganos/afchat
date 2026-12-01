@@ -7,7 +7,7 @@ description: Run or explain the Aristo tokens/sec throughput benchmark (gemma-4-
 
 > **⚠️ SUPER IMPORTANT — SAME AGENT rule (applies to ALL afchat benchmarking):**
 > the lab/benchmarks and Aristo share ONE agent definition —
-> `packages/gemma4-qa/package.json` (model, system prompt, tools, and every
+> `packages/aristo-agent/package.json` (model, system prompt, tools, and every
 > runtime knob: `max_steps`, `max_tool_result_chars`, `num_predict`,
 > `temperature`, `context_length`). Benchmarks exist to predict Aristo's
 > production behavior. Never tune agent behavior in a lab config or script — fix

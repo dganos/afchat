@@ -47,6 +47,7 @@ const { PDFParse } = require('pdf-parse')
 
 const { availableMemory } = require('./available-memory')
 const { loadPackage, resolveOllamaModel } = require('./agent-package')
+const { detectGpu } = require('./gpu-detect')
 
 // The app talks ONLY to its own bundled Ollama, which the launcher (main.js /
 // start-server.js) starts on a private port and serves from resources/models.
@@ -68,12 +69,16 @@ const NUM_THREAD = parseInt(process.env.ARISTO_NUM_THREAD, 10) || undefined
 
 // The model is the one pinned by the agent package, served from the bundled
 // models directory. It is resolved lazily on the first request because the
-// bundled Ollama may not be up yet when this module loads. We never auto-select
-// a different installed model — the app ships exactly one model on purpose.
+// bundled Ollama may not be up yet when this module loads. The only automatic
+// choice is the package's gpu_model, on a machine with a large enough NVIDIA GPU;
+// otherwise it is model.id (or an installed allowlisted model if that is absent).
 let currentModel = null
 // Flips true once the model is warmed up (loaded into memory) at startup, so the UI
 // can show a loading state and block input until the first question will be fast.
 let modelReady = false
+// Why currentModel was chosen at startup, for the UI's startup message:
+// { reason: 'gpu' | 'default' | 'fallback', gpu: { name, vramGB } | null }
+let modelPick = null
 // Set to a human-readable reason when warm-up fails (e.g. out of memory) so the UI
 // can show the truth instead of a perpetual "loading" or a generic error.
 let modelError = null
@@ -92,6 +97,30 @@ async function memoryHint(model) {
   return null
 }
 
+async function pickGpuModel(installedModels) {
+  const want = AGENT?.gpu_model
+  if (!want?.id) return null
+  const gpu = await detectGpu()
+  modelPick = { reason: 'default', gpu: gpu ? { name: gpu.name, vramGB: Math.round(gpu.vramGB * 10) / 10 } : null }
+  if (!gpu) {
+    console.log('[api] no NVIDIA GPU detected; using the CPU default model')
+    return null
+  }
+  const minGB = want.min_vram_gb ?? 0
+  if (gpu.vramGB < minGB) {
+    console.log(`[api] GPU ${gpu.name} has ${gpu.vramGB.toFixed(1)} GB VRAM (< ${minGB} GB); using the CPU default model`)
+    return null
+  }
+  const id = resolveOllamaModel(installedModels, want.id)
+  if (!id) {
+    console.log(`[api] GPU ${gpu.name} (${gpu.vramGB.toFixed(1)} GB) detected, but ${want.id} is not installed; using the default model`)
+    return null
+  }
+  console.log(`[api] GPU ${gpu.name} (${gpu.vramGB.toFixed(1)} GB VRAM) detected; using GPU model: ${id}`)
+  modelPick.reason = 'gpu'
+  return id
+}
+
 async function ensureCurrentModel() {
   if (currentModel) return currentModel
   try {
@@ -101,7 +130,12 @@ async function ensureCurrentModel() {
     // models dir. If it is missing, surface that — never substitute a different
     // (e.g. system-installed) model.
     const fromPkg = resolveOllamaModel(data.models || [], AGENT?.model?.id)
-    if (fromPkg) {
+    // GPU machines: if the package declares a gpu_model, an NVIDIA GPU with
+    // enough VRAM is present and that model is installed, start with it.
+    const gpuPick = await pickGpuModel(data.models || [])
+    if (gpuPick) {
+      currentModel = gpuPick
+    } else if (fromPkg) {
       currentModel = fromPkg
       console.log(`[api] using agent-package model: ${currentModel}`)
     } else {
@@ -113,6 +147,7 @@ async function ensureCurrentModel() {
       if (alt) {
         currentModel = alt
         console.log(`[api] package default absent; using installed allowlisted model: ${currentModel}`)
+        modelPick = { ...(modelPick || { gpu: null }), reason: 'fallback' }
       } else {
         modelError = `No allowlisted model installed. Download one of the model packages (${(AGENT?.agentic_models || []).join(', ')}) from the release and extract it into resources/models.`
         console.error(`[api] ${modelError}`)
@@ -255,7 +290,7 @@ const ollamaModel = (name) => wrapLanguageModel({
 // silent process death or wrong answers.
 let agentLoadError = null
 const AGENT = (() => {
-  const file = process.env.AGENT_PACKAGE || path.join(__dirname, '../packages/gemma4-qa')
+  const file = process.env.AGENT_PACKAGE || path.join(__dirname, '../packages/aristo-agent')
   try {
     const p = loadPackage(file)
     console.log(`[api] loaded agent package: ${p.name} (model=${p.model.id}, tools=${p.toolAllowlist.join(',')}, steps=${p.runtime.max_steps}, cap=${p.runtime.max_tool_result_chars})`)
@@ -1435,7 +1470,7 @@ const server = http.createServer(async (req, res) => {
   // model is loaded, so the first question is never slowed by a cold model load.
   if (req.method === 'GET' && req.url === '/ready') {
     res.writeHead(200, { 'Content-Type': 'application/json' })
-    res.end(JSON.stringify({ ready: modelReady, model: currentModel, error: modelError }))
+    res.end(JSON.stringify({ ready: modelReady, model: currentModel, pick: modelPick, error: modelError }))
     return
   }
 

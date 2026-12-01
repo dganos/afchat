@@ -96,8 +96,8 @@ class RepresentativeSubsetTest(unittest.TestCase):
 class AgentPackageTest(unittest.TestCase):
     def test_gemma4_package_loads(self):
         # The shared agent package lives at the repo root (loaded by lab AND Aristo).
-        pkg = load_package(LAB.parent / "packages" / "gemma4-qa")
-        self.assertEqual(pkg.name, "gemma4-qa")
+        pkg = load_package(LAB.parent / "packages" / "aristo-agent")
+        self.assertEqual(pkg.name, "aristo-agent")
         self.assertEqual(pkg.model["id"], "gemma-4-e4b:latest")
         self.assertEqual(pkg.model["context_length"], 32768)
         self.assertEqual(pkg.tool_names,

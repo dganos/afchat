@@ -1,6 +1,6 @@
 """Agent packages: the single source of truth for an agent's inference behaviour.
 
-A *package* is a folder (e.g. `packages/gemma4-qa/`) holding everything needed to
+A *package* is a folder (e.g. `packages/aristo-agent/`) holding everything needed to
 reproduce one agent: the model to load, the runtime knobs, the tool CONTRACTS
 (name + description + JSON-schema the model sees), and the system prompt. Both
 afchat_lab (Python) and the Aristo app (JS) load the SAME package and supply only
@@ -8,10 +8,10 @@ the tool *implementations* for their runtime — neither holds the prompt, the t
 descriptions, or the runtime knobs internally.
 
 Canonical format (read directly by both, no derived copies):
-    packages/gemma4-qa/package.json    — model, runtime, tools[{name,description,parameters}]
-    packages/gemma4-qa/system_prompt.md — the system prompt text
+    packages/aristo-agent/package.json    — model, runtime, tools[{name,description,parameters}]
+    packages/aristo-agent/system_prompt.md — the system prompt text
 
-    pkg = load_package("../packages/gemma4-qa")
+    pkg = load_package("../packages/aristo-agent")
     tools = openai_tools(pkg)   # [{type:function, function:{name,description,parameters}}]
     await answer_question_ollama(session, tools, base_url, pkg.model["id"], corpus_dir,
                                  question, pkg.runtime, system_prompt=pkg.system_prompt)
@@ -55,7 +55,7 @@ def load_package(path: str | Path) -> AgentPackage:
     A package may declare `"extends": "<relative path to a base package>"` (one
     level, no chains). This is how the lab's per-model candidate packages
     (afchat_lab/agents/<label>/) stay glued to the PRODUCTION package in the
-    Aristo folder (packages/gemma4-qa): they carry only their model block and
+    Aristo folder (packages/aristo-agent): they carry only their model block and
     inherit the system prompt, tool contracts, and runtime knobs from production
     — so a production contract change automatically applies to every candidate,
     and candidates can never silently drift.
