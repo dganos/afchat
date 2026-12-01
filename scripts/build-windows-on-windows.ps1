@@ -51,6 +51,11 @@ param(
                        # the operator extracts chosen model zip(s) + the core
                        # (bge-m3) zip into resources\models after install.
   [switch]$Portable,   # build portable app+models zips instead of an NSIS installer
+  # NVIDIA GPU runtime to ship inside the bundled ollama (lib\ollama\cuda_*).
+  # 'cuda_v12' (default) works with older drivers too; 'none' = CPU-only bundle
+  # (the old behaviour). AMD ROCm/HIP is never shipped. Both CUDA sets together
+  # are ~2 GB, too close to GitHub's 2 GB/file limit for the installer.
+  [ValidateSet('none', 'cuda_v12', 'cuda_v13')] [string]$Cuda = 'cuda_v12',
   [int]$SplitSizeMB = 1900,
   [string]$OllamaUrl = 'https://github.com/ollama/ollama/releases/latest/download/ollama-windows-amd64.zip'
 )
@@ -88,15 +93,18 @@ function New-StoredZip {
     [Parameter(Mandatory)] [string]   $OutFile,
     [Parameter(Mandatory)] [string]   $SourceDir,   # directory to walk
     [string]                          $ArcPrefix,   # path prefix inside the zip
-    [string[]]                        $ExcludeDirs = @()  # absolute paths to skip
+    [string[]]                        $ExcludeDirs = @(),  # absolute paths to skip
+    [string[]]                        $IncludeFiles = $null  # if set: zip ONLY these files (under SourceDir)
   )
   Add-Type -AssemblyName System.IO.Compression | Out-Null
   if (Test-Path $OutFile) { Remove-Item $OutFile -Force }
   $src = (Resolve-Path $SourceDir).Path.TrimEnd('\')
   $fs  = [System.IO.File]::Open($OutFile, [System.IO.FileMode]::Create)
   $zip = New-Object System.IO.Compression.ZipArchive($fs, [System.IO.Compression.ZipArchiveMode]::Create)
+  $files = if ($null -ne $IncludeFiles) { $IncludeFiles | ForEach-Object { Get-Item -LiteralPath $_ } }
+           else { Get-ChildItem -LiteralPath $src -Recurse -File }
   try {
-    Get-ChildItem -LiteralPath $src -Recurse -File | ForEach-Object {
+    $files | ForEach-Object {
       $full = $_.FullName
       foreach ($ex in $ExcludeDirs) {
         if ($full.StartsWith($ex, [System.StringComparison]::OrdinalIgnoreCase)) { return }
@@ -239,7 +247,35 @@ foreach ($altId in @($pkgJson.agentic_models)) {
   if ($altId -and $altId -ne $modelId) { Test-ModelStaged -Id $altId -Kind 'agentic-alt' }
 }
 
-Info "Build plan: model='$modelId', embed='$embedId', docs='$DocsDir', out='$Dist'"
+# The model store ships ONLY the models the agent package names (model.id,
+# embed_model, agentic_models, gpu_model) that are staged locally: their manifests
+# plus the blobs those manifests reference. Anything else pulled into
+# resources\models (experiments, models dropped from the menu) stays out.
+function Get-ModelStoreFiles {
+  param([string[]]$Ids)
+  $files = New-Object System.Collections.Generic.List[string]
+  $seen  = @{}
+  foreach ($id in ($Ids | Where-Object { $_ } | Select-Object -Unique)) {
+    $n, $t = $id -split ':', 2
+    if (-not $t) { $t = 'latest' }
+    $mf = Join-Path $ModelsDir ("manifests\registry.ollama.ai\library\{0}\{1}" -f $n, $t)
+    if (-not (Test-Path $mf)) { continue }
+    $files.Add($mf)
+    $m = Get-Content $mf -Raw | ConvertFrom-Json
+    foreach ($d in @($m.config.digest) + @($m.layers | ForEach-Object { $_.digest })) {
+      if (-not $d -or $seen.ContainsKey($d)) { continue }
+      $seen[$d] = $true
+      $blob = Join-Path $ModelsDir ("blobs\" + ($d -replace ':', '-'))
+      if (-not (Test-Path $blob)) { Die "model '$id': blob $d is missing from resources\models\blobs." }
+      $files.Add($blob)
+    }
+    Ok ("model store: {0}" -f $id)
+  }
+  return ,$files.ToArray()
+}
+$shipIds = @($modelId, $embedId) + @($pkgJson.agentic_models) + @($pkgJson.gpu_model.id)
+
+Info "Build plan: model='$modelId', embed='$embedId', gpu='$($pkgJson.gpu_model.id)', cuda='$Cuda', docs='$DocsDir', out='$Dist'"
 
 # ── 1. Windows ollama runtime (CPU-only) ──────────────────────────────────────
 Info '[1/5] Preparing Windows ollama runtime'
@@ -249,9 +285,14 @@ if ($RefreshOllama -or -not (Test-Path $OllamaZip)) {
 } else {
   Ok "using cached $OllamaZip"
 }
-# Extract ollama.exe, vc_redist, and the whole lib\ollama EXCEPT GPU runtimes
-# (cuda/rocm/hip) — the air-gapped target is CPU-only, and GPU blobs are huge.
+# Extract ollama.exe, vc_redist, and lib\ollama: the CPU backends always, plus the
+# ONE CUDA runtime chosen by -Cuda (so a machine with an NVIDIA GPU, e.g. a 24 GB
+# card running the package's gpu_model, uses it). ROCm/HIP and the other CUDA
+# set are skipped — GPU blobs are huge.
 New-Item -ItemType Directory -Force -Path $OllamaDir | Out-Null
+# Drop CUDA sets left from an earlier build with a different -Cuda choice.
+Get-ChildItem (Join-Path $OllamaDir 'lib\ollama') -Directory -Filter 'cuda_*' -ErrorAction SilentlyContinue |
+  Where-Object { $_.Name -ne $Cuda } | Remove-Item -Recurse -Force
 Add-Type -AssemblyName System.IO.Compression.FileSystem | Out-Null
 $zip = [System.IO.Compression.ZipFile]::OpenRead($OllamaZip)
 try {
@@ -262,7 +303,7 @@ try {
     $keep = ($n -eq 'ollama.exe') -or ($n -eq 'vc_redist.x64.exe') -or ($n -like 'lib/ollama/*')
     if (-not $keep) { continue }
     $isGpu = $false; foreach ($g in $gpu) { if ($n -like $g) { $isGpu = $true; break } }
-    if ($isGpu) { continue }
+    if ($isGpu -and -not ($Cuda -ne 'none' -and $n -like "lib/ollama/$Cuda/*")) { continue }
     $dest = Join-Path $OllamaDir ($n -replace '/', '\')
     New-Item -ItemType Directory -Force -Path (Split-Path $dest) | Out-Null
     [System.IO.Compression.ZipFileExtensions]::ExtractToFile($e, $dest, $true)
@@ -270,6 +311,10 @@ try {
 } finally { $zip.Dispose() }
 if (-not (Test-Path (Join-Path $OllamaDir 'ollama.exe'))) { Die 'ollama.exe was not extracted — check the runtime URL.' }
 Ok ("ollama runtime: {0}" -f (Get-SizeStr (Join-Path $OllamaDir 'ollama.exe')))
+if ($Cuda -ne 'none') {
+  if (-not (Test-Path (Join-Path $OllamaDir "lib\ollama\$Cuda"))) { Die "-Cuda $Cuda was requested but lib/ollama/$Cuda is not in the ollama zip." }
+  Ok "NVIDIA GPU runtime included: $Cuda"
+} else { Ok 'CPU-only runtime (no CUDA)' }
 
 # ── 2. Install dependencies (pulls the Windows canvas binary) ──────────────────
 Info '[2/5] npm install (fetches @napi-rs/canvas-win32-x64-msvc)'
@@ -316,7 +361,7 @@ if ($Portable) {
   New-StoredZip -OutFile $AppZip -SourceDir $Unpacked -ArcPrefix 'win-unpacked'
   Ok ("{0}  ({1})" -f (Split-Path $AppZip -Leaf), (Get-SizeStr $AppZip))
   Ok 'models zip...'
-  New-StoredZip -OutFile $ModelsZip -SourceDir $ModelsDir -ArcPrefix 'win-unpacked/resources/models'
+  New-StoredZip -OutFile $ModelsZip -SourceDir $ModelsDir -ArcPrefix 'win-unpacked/resources/models' -IncludeFiles (Get-ModelStoreFiles $shipIds)
   Ok ("{0}  ({1})" -f (Split-Path $ModelsZip -Leaf), (Get-SizeStr $ModelsZip))
   $parts = @()
   if ($SplitSizeMB -gt 0 -and (Get-Item $ModelsZip).Length -gt ([int64]$SplitSizeMB * 1MB)) {
@@ -351,7 +396,7 @@ else {
   # Model store -> stored zip (entries: blobs/.., manifests/..), then split into the
   # parts the installer assembles next to itself. Always split so part00 exists.
   Ok 'model zip (store)...'
-  New-StoredZip -OutFile $ModelsZip -SourceDir $ModelsDir -ArcPrefix ''
+  New-StoredZip -OutFile $ModelsZip -SourceDir $ModelsDir -ArcPrefix '' -IncludeFiles (Get-ModelStoreFiles $shipIds)
   $chunk = if ($SplitSizeMB -gt 0) { $SplitSizeMB } else { 1900 }
   Ok ("splitting model zip into <{0} MB parts..." -f $chunk)
   Get-ChildItem -Path $Dist -Filter 'Aristo-Windows-models.zip.part*' -ErrorAction SilentlyContinue | Remove-Item -Force
