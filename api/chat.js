@@ -1770,15 +1770,9 @@ const server = http.createServer(async (req, res) => {
           validated: validated.has(m.name),            // in the agent package (tested)
           installed: true,
         }))
-      // The package menu is THE menu: models ship as standalone release assets,
-      // so an allowlisted model may not be on disk yet — still show it (greyed in
-      // the UI with a download hint) so the user sees the full choice of three.
-      const installedNames = new Set(installedList.map(m => m.name))
-      const missing = [...validated]
-        .filter(n => n && !installedNames.has(n))
-        .map(n => ({ name: n, size: 0, parameterSize: null, quantization: null, family: null,
-                     fitsInRAM: true, toolsCapable: true, validated: true, installed: false }))
-      const models = [...installedList, ...missing]
+      // Only installed models are offered: a package model that is not on disk
+      // is left out of the picker rather than shown as unavailable.
+      const models = installedList
         // validated first, then by size — the tested models lead the list
         .sort((a, b) => (b.validated - a.validated) || (a.size - b.size))
 
