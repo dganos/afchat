@@ -26,6 +26,7 @@ process.env.ARISTO_LLAMA_EMBED_PORT = LLAMA_EMBED_PORT
 if (llamaServers.chatModelPath) process.env.ARISTO_MODEL_PATH = llamaServers.chatModelPath
 if (llamaServers.embedModelPath) process.env.ARISTO_EMBED_MODEL_PATH = llamaServers.embedModelPath
 process.env.ARISTO_DATA_DIR = process.env.ARISTO_DATA_DIR || path.join(__dirname, '.data')
+if (process.env.ARISTO_DISABLE_EMBEDDINGS) process.env.ARISTO_DISABLE_EMBEDDINGS = process.env.ARISTO_DISABLE_EMBEDDINGS
 require('./api/chat.js')
 
 // Clean up on exit
