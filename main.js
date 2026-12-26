@@ -1,28 +1,16 @@
-const { app, BrowserWindow, ipcMain } = require('electron')
-const { spawn } = require('child_process')
+const { app, BrowserWindow } = require('electron')
 const path = require('path')
 const fs = require('fs')
+const { startLlamaServers } = require('./api/llama-launcher')
 
-let ollamaProcess = null
+let llamaServers = null
 let mainWindow = null
 const earlyLogs = []
 
-// The app runs its OWN bundled Ollama on a private port and serves models only
-// from its bundled store — it must never touch a system-installed Ollama. We
-// avoid the default 11434 on purpose: if the user has their own Ollama there, a
-// shared port would let the app silently bind-fail and talk to theirs instead.
-const OLLAMA_PORT = process.env.ARISTO_OLLAMA_PORT || '11435'
-const OLLAMA_BASE = `http://localhost:${OLLAMA_PORT}`
-
-// KV-cache quantization is HARDWARE-DEPENDENT — gate it, don't hardcode. q8_0 halves
-// the 32k KV footprint and wins on RAM-tight CPU-only targets (the 8 GB Intel
-// air-gapped box: +9–18% tok/s and no memory-pressure swap stalls), but REGRESSES
-// generation ~48% on Apple Silicon (Metal has no optimized q8_0-KV kernel — it
-// dequantizes the KV cache every token on the GPU), where f16 at 32k fits fine
-// anyway (measured M1 Pro: 42→22 tok/s with q8_0). Default per platform; override
-// per machine with ARISTO_KV_CACHE_TYPE after checking the aristo-tps-bench skill.
-const KV_CACHE_TYPE = process.env.ARISTO_KV_CACHE_TYPE ||
-  ((process.platform === 'darwin' && process.arch === 'arm64') ? 'f16' : 'q8_0')
+// The app runs its OWN bundled llama-server processes on private localhost ports
+// and serves models only from resources/models (GGUF files).
+const LLAMA_PORT = process.env.ARISTO_LLAMA_PORT || '11435'
+const LLAMA_EMBED_PORT = process.env.ARISTO_LLAMA_EMBED_PORT || '11436'
 
 function sendLog(source, text) {
   if (mainWindow && !mainWindow.isDestroyed()) {
@@ -50,69 +38,30 @@ async function waitForPort(url, retries = 40, intervalMs = 500) {
   throw new Error(`Service not ready: ${url}`)
 }
 
-function startOllama() {
-  const bin = getResourcePath(
-    process.platform === 'win32' ? 'ollama/ollama.exe' : 'ollama/ollama'
-  )
-  // The bundled runtime is required — we never fall back to a system Ollama, so
-  // that the app only ever uses its own binary, port, and bundled models. If the
-  // binary is missing this is a hard, visible failure (the API health check will
-  // fail and the window surfaces it) rather than a silent hand-off to the user's
-  // own Ollama.
-  if (!fs.existsSync(bin)) {
-    const msg = `[ollama] FATAL: bundled runtime not found at ${bin} — the app cannot start its own Ollama.`
-    console.error(msg)
-    sendLog('ollama', msg + '\n')
-    return
-  }
-  ollamaProcess = spawn(bin, ['serve'], {
-    env: {
-      ...process.env,
-      OLLAMA_MODELS: getResourcePath('models'),
-      OLLAMA_HOST: `127.0.0.1:${OLLAMA_PORT}`,
-      // Keep up to two models resident: the chat model (gemma, ~4.5 GB) AND the
-      // small embedder (bge-m3, ~1.2 GB) used by search_content's semantic
-      // supplement. At 1, every semantic lookup evicted gemma and forced a cold
-      // reload on the next turn. Both fit together on 16 GB (~5.7 GB). CAVEAT: on
-      // the 8 GB air-gapped target this is tight with swap disabled — if the
-      // embedder can't load there, the semantic supplement degrades to
-      // lexical-only (search_content catches the embed failure), so it won't
-      // crash, but keeping 2 resident on 8 GB needs validation.
-      OLLAMA_MAX_LOADED_MODELS: '2',
-      // Flash Attention: faster decode (~+15%) and prefill on Apple Silicon, and
-      // it is off by default in Ollama. Measured net win for our doc-QA workload.
-      OLLAMA_FLASH_ATTENTION: '1',
-      // Hardware-gated KV cache type (see KV_CACHE_TYPE above): f16 on Apple Silicon,
-      // q8_0 on CPU-only/RAM-tight targets; per-machine override via ARISTO_KV_CACHE_TYPE.
-      OLLAMA_KV_CACHE_TYPE: KV_CACHE_TYPE,
-      // Keep the (single) model resident indefinitely so an idle pause never
-      // triggers a cold reload mid-session. The API server warms it up at startup
-      // so the first question is fast too. before-quit unloads it.
-      OLLAMA_KEEP_ALIVE: '-1'
-    }
-  })
-  ollamaProcess.stdout.on('data', d => {
-    const text = d.toString()
-    console.log('[ollama]', text)
-    sendLog('ollama', text)
-  })
-  ollamaProcess.stderr.on('data', d => {
-    const text = d.toString()
-    console.log('[ollama]', text)
-    sendLog('ollama', text)
-  })
-}
-
 app.whenReady().then(async () => {
-  startOllama()
+  const modelsDir = process.env.ARISTO_MODELS_DIR || getResourcePath('models')
+  const llamaDir = getResourcePath('llama')
+  const agentPkg = process.env.AGENT_PACKAGE || path.join(__dirname, 'packages', 'aristo-agent')
 
-  // Pass documents path + the private Ollama port to the API server via env, so
-  // it talks to our bundled Ollama and never the system default port.
+  llamaServers = startLlamaServers({
+    llamaDir,
+    modelsDir,
+    agentPackagePath: agentPkg,
+    chatPort: LLAMA_PORT,
+    embedPort: LLAMA_EMBED_PORT,
+    onLog: sendLog,
+  })
+
+  // Pass paths + private llama-server ports to the API server via env.
   process.env.DOCS_PATH = getResourcePath('documents')
   // The installer ships NO documents (the user adds their own), so create the
   // folder on first launch — uploads and the folder tools need it to exist.
   try { fs.mkdirSync(process.env.DOCS_PATH, { recursive: true }) } catch {}
-  process.env.ARISTO_OLLAMA_PORT = OLLAMA_PORT
+  process.env.ARISTO_MODELS_DIR = modelsDir
+  process.env.ARISTO_LLAMA_PORT = LLAMA_PORT
+  process.env.ARISTO_LLAMA_EMBED_PORT = LLAMA_EMBED_PORT
+  if (llamaServers.chatModelPath) process.env.ARISTO_MODEL_PATH = llamaServers.chatModelPath
+  if (llamaServers.embedModelPath) process.env.ARISTO_EMBED_MODEL_PATH = llamaServers.embedModelPath
   // Writable dir for user edits (e.g. the system-prompt override) — userData is
   // writable in both dev and packaged builds (the bundled resources are not).
   process.env.ARISTO_DATA_DIR = app.getPath('userData')
@@ -136,15 +85,13 @@ app.whenReady().then(async () => {
 
   const isDev = !app.isPackaged
 
-  // Wait for backends — and in dev, also wait for the Next dev server.
+  // Wait for API server (and in dev, Next dev server). Don't block opening the
+  // window on llama-server model loading — the UI shows a boot loader while
+  // polling /ready until qwen3.8 finishes loading into memory.
   const waits = [
-    waitForPort(OLLAMA_BASE),
-    waitForPort('http://localhost:3001/health')
+    waitForPort('http://localhost:3001/health'),
   ]
   if (isDev) waits.push(waitForPort('http://localhost:3000'))
-  // A backend that never comes up must not leave the user staring at nothing:
-  // create the window regardless so the failure is visible (the API server
-  // surfaces its own errors, e.g. a missing agent package) instead of silent.
   try {
     await Promise.all(waits)
   } catch (err) {
@@ -175,7 +122,7 @@ app.whenReady().then(async () => {
   // as one dedicated window (focus it if already open) with the same web prefs.
   let learningWindow = null
   mainWindow.webContents.setWindowOpenHandler(({ url }) => {
-    if (!url.includes('view=learning')) return { action: 'allow' }  // unchanged default for other links
+    if (!url.includes('view=learning')) return { action: 'allow' }
     if (learningWindow && !learningWindow.isDestroyed()) {
       learningWindow.focus()
       return { action: 'deny' }
@@ -201,5 +148,5 @@ app.whenReady().then(async () => {
 })
 
 app.on('before-quit', () => {
-  if (ollamaProcess) ollamaProcess.kill()
+  if (llamaServers) llamaServers.stop()
 })

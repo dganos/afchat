@@ -4,8 +4,8 @@ import { useState, useEffect, useRef } from 'react'
 import { Terminal, ChevronUp, ChevronDown } from 'lucide-react'
 
 export function LogsPanel() {
-  const [logs, setLogs] = useState({ ollama: [], api: [] })
-  const [activeTab, setActiveTab] = useState('ollama')
+  const [logs, setLogs] = useState({ llama: [], api: [] })
+  const [activeTab, setActiveTab] = useState('llama')
   const [open, setOpen] = useState(false)
   const scrollRef = useRef(null)
 
@@ -14,7 +14,7 @@ export function LogsPanel() {
       window.electronLogs.onLog((source, text) => {
         setLogs(prev => ({
           ...prev,
-          [source]: [...prev[source], { time: new Date().toLocaleTimeString(), text: text.trimEnd() }].slice(-200)
+          [source]: [...(prev[source] || []), { time: new Date().toLocaleTimeString(), text: text.trimEnd() }].slice(-200)
         }))
       })
     }
@@ -38,7 +38,7 @@ export function LogsPanel() {
         <Terminal className="h-3.5 w-3.5" />
         <span className="font-medium">Logs</span>
         <span className="ml-1 text-[10px] opacity-60">
-          ollama: {logs.ollama.length} | api: {logs.api.length}
+          llama: {logs.llama.length} | api: {logs.api.length}
         </span>
         {open ? <ChevronDown className="h-3.5 w-3.5 ml-auto" /> : <ChevronUp className="h-3.5 w-3.5 ml-auto" />}
       </button>
@@ -47,7 +47,7 @@ export function LogsPanel() {
         <div className="h-52">
           {/* Tabs */}
           <div className="flex gap-0 border-b px-2">
-            {['ollama', 'api'].map(tab => (
+            {['llama', 'api'].map(tab => (
               <button
                 key={tab}
                 onClick={() => setActiveTab(tab)}
@@ -57,7 +57,7 @@ export function LogsPanel() {
                     : 'border-transparent text-muted-foreground hover:text-foreground'
                 }`}
               >
-                {tab === 'ollama' ? 'Ollama Server' : 'Backend API'}
+                {tab === 'llama' ? 'Llama Server' : 'Backend API'}
               </button>
             ))}
           </div>

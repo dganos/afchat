@@ -1,45 +1,33 @@
-const { spawn } = require('child_process')
 const path = require('path')
+const { startLlamaServers } = require('./api/llama-launcher')
 
-const OLLAMA_BIN = path.join(__dirname, 'resources', 'ollama', process.platform === 'win32' ? 'ollama.exe' : 'ollama')
-const MODELS_PATH = path.join(__dirname, 'resources', 'models')
-const DOCS_PATH = path.join(__dirname, 'resources', 'documents')
+const LLAMA_DIR = path.join(__dirname, 'resources', 'llama')
+const MODELS_PATH = process.env.ARISTO_MODELS_DIR || path.join(__dirname, 'resources', 'models')
+const DOCS_PATH = process.env.DOCS_PATH || path.join(__dirname, 'resources', 'documents')
+const AGENT_PKG = process.env.AGENT_PACKAGE || path.join(__dirname, 'packages', 'aristo-agent')
 
-// Run our OWN bundled Ollama on a private port (never the system default 11434),
-// serving only the bundled models — the app must never touch a system Ollama.
-const OLLAMA_PORT = process.env.ARISTO_OLLAMA_PORT || '11435'
+// Run our OWN bundled llama-server instances on private localhost ports.
+const LLAMA_PORT = process.env.ARISTO_LLAMA_PORT || '11435'
+const LLAMA_EMBED_PORT = process.env.ARISTO_LLAMA_EMBED_PORT || '11436'
 
-// KV-cache type is HARDWARE-DEPENDENT (see main.js): q8_0 wins on RAM-tight CPU-only
-// targets but regresses generation ~48% on Apple Silicon (Metal dequantizes the KV
-// cache every token). Default f16 on Apple Silicon, q8_0 elsewhere; override per
-// machine with ARISTO_KV_CACHE_TYPE after benching (aristo-tps-bench skill).
-const KV_CACHE_TYPE = process.env.ARISTO_KV_CACHE_TYPE ||
-  ((process.platform === 'darwin' && process.arch === 'arm64') ? 'f16' : 'q8_0')
-
-// Start Ollama
-const ollama = spawn(OLLAMA_BIN, ['serve'], {
-  env: {
-    ...process.env,
-    OLLAMA_MODELS: MODELS_PATH,
-    OLLAMA_HOST: `127.0.0.1:${OLLAMA_PORT}`,
-    // 2, not 1: keep gemma AND the small bge-m3 embedder resident so the semantic
-    // supplement doesn't evict/reload the chat model each search (see main.js).
-    OLLAMA_MAX_LOADED_MODELS: '2',
-    // Flash Attention — faster decode/prefill on Apple Silicon; off by default.
-    OLLAMA_FLASH_ATTENTION: '1',
-    // Hardware-gated KV cache type (see KV_CACHE_TYPE above).
-    OLLAMA_KV_CACHE_TYPE: KV_CACHE_TYPE
-  }
+const llamaServers = startLlamaServers({
+  llamaDir: LLAMA_DIR,
+  modelsDir: MODELS_PATH,
+  agentPackagePath: AGENT_PKG,
+  chatPort: LLAMA_PORT,
+  embedPort: LLAMA_EMBED_PORT,
 })
-ollama.stdout.on('data', d => console.log('[ollama]', d.toString().trimEnd()))
-ollama.stderr.on('data', d => console.log('[ollama]', d.toString().trimEnd()))
 
-// Start API server (pin it to our private Ollama port)
+// Start API server (pinned to our private llama-server ports)
 process.env.DOCS_PATH = DOCS_PATH
-process.env.ARISTO_OLLAMA_PORT = OLLAMA_PORT
+process.env.ARISTO_MODELS_DIR = MODELS_PATH
+process.env.ARISTO_LLAMA_PORT = LLAMA_PORT
+process.env.ARISTO_LLAMA_EMBED_PORT = LLAMA_EMBED_PORT
+if (llamaServers.chatModelPath) process.env.ARISTO_MODEL_PATH = llamaServers.chatModelPath
+if (llamaServers.embedModelPath) process.env.ARISTO_EMBED_MODEL_PATH = llamaServers.embedModelPath
 process.env.ARISTO_DATA_DIR = process.env.ARISTO_DATA_DIR || path.join(__dirname, '.data')
 require('./api/chat.js')
 
 // Clean up on exit
-process.on('SIGINT', () => { ollama.kill(); process.exit() })
-process.on('SIGTERM', () => { ollama.kill(); process.exit() })
+process.on('SIGINT', () => { llamaServers.stop(); process.exit() })
+process.on('SIGTERM', () => { llamaServers.stop(); process.exit() })

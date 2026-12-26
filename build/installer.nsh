@@ -21,7 +21,7 @@
       nsExec::ExecToLog '"$SYSDIR\tar.exe" -xf "$PLUGINSDIR\models.zip" -C "$INSTDIR\resources\models"'
       Pop $0
       Delete "$PLUGINSDIR\models.zip"
-      IfFileExists "$INSTDIR\resources\models\blobs\*.*" done extractFailed
+      IfFileExists "$INSTDIR\resources\models\*.gguf" done extractFailed
     extractFailed:
       MessageBox MB_ICONEXCLAMATION "Aristo: model extraction failed. The app will start without a model until resources\models is populated."
       Goto done

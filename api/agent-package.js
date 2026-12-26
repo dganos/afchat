@@ -29,22 +29,66 @@ function loadPackage(pkgPath) {
   return pkg
 }
 
-// The package model id is provider-specific (e.g. LM Studio "google/gemma-4-e4b").
-// Aristo runs on Ollama, so resolve the package model to an installed Ollama tag
-// best-effort: exact match, then by the basename, then by prefix. Returns null if
-// nothing matches (caller falls back to auto-selection).
-function resolveOllamaModel(installed, pkgModelId) {
-  if (!pkgModelId || !installed || !installed.length) return null
-  const names = installed.map(m => m.name)
-  const id = pkgModelId.toLowerCase()
-  const base = id.split('/').pop() // "google/gemma-4-e4b" -> "gemma-4-e4b"
-  const lc = n => n.toLowerCase()
-  return (
-    names.find(n => lc(n) === id || lc(n) === base) ||
-    names.find(n => lc(n).startsWith(base)) ||
-    names.find(n => lc(n).split(':')[0] === base) ||
-    null
-  )
+// Resolve a GGUF file path inside modelsDir for llama-server:
+//   1. Explicit envOverride (e.g. ARISTO_MODEL_PATH / ARISTO_EMBED_MODEL_PATH)
+//   2. Exact configured filename (pkg.model.file / pkg.embed_model.file)
+//   3. Case-insensitive fallback scan of *.gguf in modelsDir matching hint
+//      (handles shard 00001-of-NNNNN and quantization suffix variants; skips mmproj).
+function resolveGgufModel({ modelsDir, configuredFile, hint, excludeHint, envOverride }) {
+  if (envOverride) {
+    return fs.existsSync(envOverride) ? envOverride : null
+  }
+  if (!modelsDir || !fs.existsSync(modelsDir)) return null
+  if (configuredFile) {
+    const exact = path.join(modelsDir, configuredFile)
+    if (fs.existsSync(exact)) return exact
+  }
+  let entries
+  try {
+    entries = fs.readdirSync(modelsDir, { withFileTypes: true })
+  } catch {
+    return null
+  }
+  const ggufs = entries
+    .filter(e => e.isFile() && e.name.toLowerCase().endsWith('.gguf'))
+    .map(e => e.name)
+    .filter(n => {
+      const lc = n.toLowerCase()
+      if (lc.includes('mmproj')) return false
+      // For multi-shard GGUF files, llama-server takes only shard 00001-of-NNNNN
+      const shard = lc.match(/-(\d{5})-of-\d{5}\.gguf$/)
+      if (shard && shard[1] !== '00001') return false
+      return true
+    })
+    .sort()
+
+  const hintLc = (hint || '').toLowerCase()
+  const excludeLc = (excludeHint || '').toLowerCase()
+  const match = ggufs.find(n => {
+    const lc = n.toLowerCase()
+    if (excludeLc && lc.includes(excludeLc)) return false
+    return !hintLc || lc.includes(hintLc)
+  })
+  return match ? path.join(modelsDir, match) : null
 }
 
-module.exports = { loadPackage, resolveOllamaModel }
+// Compute total byte size of a GGUF model (including all shards if split).
+function ggufTotalSize(modelPath) {
+  if (!modelPath || !fs.existsSync(modelPath)) return 0
+  try {
+    const dir = path.dirname(modelPath)
+    const base = path.basename(modelPath)
+    const shard = base.match(/^(.*)-\d{5}-of-(\d{5})\.gguf$/i)
+    if (shard) {
+      const prefix = shard[1].toLowerCase() + '-'
+      return fs.readdirSync(dir)
+        .filter(n => n.toLowerCase().startsWith(prefix) && n.toLowerCase().endsWith('.gguf'))
+        .reduce((sum, n) => sum + fs.statSync(path.join(dir, n)).size, 0)
+    }
+    return fs.statSync(modelPath).size
+  } catch {
+    return 0
+  }
+}
+
+module.exports = { loadPackage, resolveGgufModel, ggufTotalSize }

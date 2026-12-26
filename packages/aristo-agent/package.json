@@ -3,32 +3,23 @@
   "version": 13,
   "description": "QA over a document corpus. The model is not handed the documents — it must use read-only filesystem tools to find and read the right passage, then answer grounded in the text. Single source of truth for both afchat_lab (Python) and the Aristo app (JS): both load this package and supply only the tool implementations for their runtime.",
   "model": {
-    "id": "gemma-4-e4b:latest",
-    "label": "gemma-4-e4b",
+    "id": "qwen3.8-27b",
+    "label": "qwen3.8-27b",
+    "file": "qwen3.8-27b-Q4_K_M.gguf",
     "context_length": 32768
   },
-  "_comment_agentic_models": "THE model menu: exactly what the end user sees and chooses from, installed or not (the app shows uninstalled entries greyed with a download hint — models ship as STANDALONE GitHub release assets, one zip per model, built by scripts/package-model-assets.py; the Aristo installer contains NO chat models). Validation state: gemma-4-e4b = production 91%; qwen3:30b-a3b + gemma4:26b-a4b-it-qat + qwen3.8:27b (dense, ~16.5 GB Q4, 24 GB-GPU target) = A5000/Z4 candidates pending the 50Q (afchat_lab/Z4-VALIDATION.md).",
-  "agentic_models": [
-    "gemma-4-e4b:latest",
-    "qwen3:30b-a3b",
-    "gemma4:26b-a4b-it-qat",
-    "qwen3.8:27b"
-  ],
-  "_comment_gpu_model": "Startup override for GPU machines: if an NVIDIA GPU with at least min_vram_gb of VRAM is detected (nvidia-smi) AND this model is installed, Aristo starts with it instead of model.id. Otherwise model.id stays the default. 22 GB threshold = a 24 GB card (nvidia-smi reports slightly under the nominal size) — qwen3.8:27b Q4_K_M is ~16.5 GB, leaving room for the 32k KV cache.",
-  "gpu_model": {
-    "id": "qwen3.8:27b",
-    "min_vram_gb": 22
-  },
-  "_comment_embed_model": "Local embedding model for the semantic-retrieval supplement in search_content (rescues cross-language term-mismatch cases grep misses). Open, on-device via the bundled Ollama. Declared here — NOT hardcoded in the loop code — so lab and app read the SAME id/knobs and the bundle build can verify it is staged. A second model the bundle MUST ship alongside model.id.",
+  "_comment_embed_model": "Local embedding model for the semantic-retrieval supplement in search_content (rescues cross-language term-mismatch cases grep misses). Open, on-device via the bundled llama.cpp server. Declared here — NOT hardcoded in the loop code — so the app and build scripts read the SAME id/file/knobs.",
   "embed_model": {
     "id": "bge-m3",
+    "file": "bge-m3-Q8_0.gguf",
     "max_input_chars": 1600,
     "top_k": 3
   },
   "runtime": {
     "temperature": 0,
     "max_steps": 8,
-    "_comment_max_tool_result_chars": "8000, not 16000: at 16000 chars (~6.4k tokens) per tool result, ~5 of the 8 steps overflow the 32k window on large documents and Ollama silently truncates the transcript — dropping the system prompt and question. 8000 keeps a full 8-step run inside the window; the visible [TRUNCATED...] marker tells the model how to recover.",
+    "enable_thinking": false,
+    "_comment_max_tool_result_chars": "8000, not 16000: at 16000 chars (~6.4k tokens) per tool result, ~5 of the 8 steps overflow the 32k window on large documents and the context truncates — dropping the system prompt and question. 8000 keeps a full 8-step run inside the window; the visible [TRUNCATED...] marker tells the model how to recover.",
     "max_tool_result_chars": 8000,
     "_comment_num_predict": "Bounds a single generation so a temp-0 repetition loop cannot run until the request timeout; ~10x the longest legitimate answer.",
     "num_predict": 2048,
@@ -58,7 +49,6 @@
     }
   },
   "system_prompt_file": "system_prompt.md",
-  "_comment_rag": "Classic-RAG mode (retrieve-then-inject, single model call, NO tools): the pipeline that matched the agentic 91% at ~2x speed (v4, 2026-08-18, two identical 50Q runs). Single source of truth for BOTH afchat_lab (harness/rag_eval.py) and Aristo (api/chat.js) — SAME AGENT rule extended to the RAG pipeline. Retrieval: blocks scored against 'title (file)\\nblock' enrichment; hybrid RRF fusing only each channel's top fuse_top_n; then doc-boost (top-2 files by summed top-3 block scores get their best in-file semantic blocks, depths per doc_boost_depths); context ordered subject-file-first. rag.models are the validated models for this mode (e2b-qat: 88% but 1.7x faster than e4b's 91%; NOTE e2b-qat CANNOT run the agentic mode with the production prompt — see agents/gemma4-e2b-qat).",
   "rag": {
     "system_prompt_file": "rag_system_prompt.md",
     "k": 12,
@@ -70,8 +60,7 @@
     ],
     "ctx_chars": 11000,
     "models": [
-      "gemma-4-e4b:latest",
-      "gemma4:e2b-it-qat"
+      "qwen3.8-27b"
     ],
     "_comment_router": "RAG mode is a CHAT first: a tiny routing call (same model, ~3 tokens, temp 0) decides whether the user's message needs the documents at all. 'chat' → a plain conversational turn with chat_system_prompt, NO retrieval (greetings/thanks/meta must not get a 4k-token excerpt dump); 'docs' → the retrieve-then-inject flow. On any router error default to 'docs' (QA is the primary use). The lab benchmark (rag_eval) bypasses the router — every benchmark item is a docs question by construction.",
     "router_prompt": "You are a router. Decide if the user's LAST message asks for INFORMATION (route: docs) or is pure social talk (route: chat). Any question — about values, times, weights, procedures, names, limits, anything — is docs. Only greetings, thanks, goodbyes, and questions about YOU (the assistant) are chat. When unsure, answer docs.\nExamples:\nשלום → chat\nתודה רבה → chat\nמי אתה? → chat\nהיי מה נשמע → chat\nכמה שוקל המסוק? → docs\nמה זמן הטיסה המרבי? → docs\nמה הנוהל במקרה של אש? → docs\nמהירות מרבית? → docs\nAnswer with EXACTLY one word: docs or chat.",
@@ -152,10 +141,5 @@
         ]
       }
     }
-  ],
-  "_comment_think_off": "Model-id PREFIXES whose agentic turns must send think:false — these families burn whole turns in the thinking channel mid-loop (lab-proven for stock gemma4 registry models and qwen3). The custom production e4b is exempt (built for the loop). Read by the app's streamOneOllamaTurn.",
-  "think_off_prefixes": [
-    "gemma4:",
-    "qwen3"
   ]
 }

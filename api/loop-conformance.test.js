@@ -1,14 +1,14 @@
 // Loop-conformance test (app side).
 //
 // Replays the shared scenarios in packages/aristo-agent/loop-conformance-scenarios.json
-// through the APP agent loop (streamChatResponse) with streamOneOllamaTurn and the
+// through the APP agent loop (streamChatResponse) with streamOneLlamaTurn and the
 // tools mocked, and asserts the recovery-nudge sequence matches the spec — the SAME
 // spec the lab asserts (afchat_lab/tests/test_loop_conformance.py). Together they
 // guarantee the two duplicated agent loops recover identically.
 //
 // chat.js starts an HTTP server on require and only exports { server }, so we drive
 // the loop by slicing out isRefusal + streamChatResponse and evaluating them against
-// mocked dependencies — no server, no Ollama.
+// mocked dependencies — no server, no llama-server.
 //
 // Run: node api/loop-conformance.test.js
 
@@ -26,13 +26,13 @@ const span = src.slice(src.indexOf('// A "not found in the documents"'), src.ind
 
 // Mocked module-scope dependencies streamChatResponse closes over.
 const AGENT = PKG
-const buildOllamaTools = () => []
+const buildTools = () => []
 const capToolResult = (x) => x
 const formatDataStreamPart = () => ''
 let currentQuestion = ''
-let currentModel = 'gemma-4-e4b:latest'  // module state referenced by the loop
+let currentModel = 'qwen3.8-27b'  // module state referenced by the loop
 let TOOL_IMPLS = {}
-let streamOneOllamaTurn = async () => ({ content: '', toolCalls: [], promptTokens: 0, completionTokens: 0 })
+let streamOneLlamaTurn = async () => ({ content: '', toolCalls: [], promptTokens: 0, completionTokens: 0 })
 
 eval(span + '\n; globalThis.__streamChatResponse = streamChatResponse;')
 
@@ -58,7 +58,7 @@ async function runScenario(scn) {
   let ri = 0, ti = 0
   const nudges = []
 
-  streamOneOllamaTurn = async ({ messages }) => {
+  streamOneLlamaTurn = async ({ messages }) => {
     // A nudge is the last user message the loop appended before this call.
     const last = messages[messages.length - 1]
     if (last && last.role === 'user' && LABEL[last.content] && !nudges.includes(LABEL[last.content])) {

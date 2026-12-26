@@ -1,63 +1,49 @@
-﻿<#
+<#
 .SYNOPSIS
-  Build a Windows x64 air-gapped bundle of Aristo, natively ON Windows.
+  Build a Windows x64 air-gapped bundle of Aristo (llama.cpp + qwen3.8-27b + bge-m3), natively ON Windows.
 
 .DESCRIPTION
   Produces (under dist\):
-    Aristo-Windows-app.zip      code + Electron + ollama runtime (NO models)
-    Aristo-Windows-models.zip   resources\models only
-  ...and, when the models zip exceeds GitHub Releases' 2 GB/file limit, splits
-  it into Aristo-Windows-models.zip.partNN for upload.
+    Aristo-Setup-<ver>.exe      NSIS installer with Electron + bundled llama.cpp runtime (llama-server.exe + DLLs)
+    Aristo-Windows-models.zip.partNN  GGUF model files (qwen3.8-27b + bge-m3), unless -SkipModels is set
 
-  Why this exists (vs scripts\build-windows.sh): that script is a macOS
-  cross-build. On macOS `npm install` only fetches the macOS @napi-rs/canvas
-  native binary, so the Windows .exe shipped a Mac binary that Windows can't
-  load -> pdf-parse threw at startup -> the API server died -> no window.
-  Building natively on Windows makes `npm install` pull
-  @napi-rs/canvas-win32-x64-msvc, so PDF support (and the app) actually work.
-  No VC++ Redistributable is required on the target: ollama + canvas import
-  only the Universal CRT, which ships with Windows 10/11.
-
-  On the TARGET (air-gapped) machine:
-    1. extract Aristo-Windows-app.zip into a folder
-    2. if the models zip was split: reassemble the parts (see final output),
-       then extract Aristo-Windows-models.zip into the SAME folder
-    3. run win-unpacked\Aristo.exe
+  Or with -Portable:
+    Aristo-Windows-app.zip      code + Electron + llama.cpp runtime (NO models)
+    Aristo-Windows-models.zip   resources\models GGUF files only
 
 .PARAMETER Force
   Re-zip even if dist\*.zip already exist.
 
-.PARAMETER RefreshOllama
-  Re-download the Windows ollama runtime even if it is cached.
+.PARAMETER RefreshLlama
+  Re-download the Windows llama.cpp runtime even if it is cached.
+
+.PARAMETER Cuda
+  NVIDIA CUDA backend to bundle: 'cuda-12.4' (default, includes cudart DLLs),
+  'cuda-13.5', or 'none' (CPU-only).
+
+.PARAMETER LlamaTag
+  Optional pinned ggml-org/llama.cpp release tag (e.g. 'b13712'). When empty,
+  resolves the latest b-numbered release from GitHub.
 
 .PARAMETER SplitSizeMB
   Max size of each models-zip part. Default 1900 (under GitHub's 2 GB limit).
   Set to 0 to disable splitting.
 
-.PARAMETER OllamaUrl
-  Override the ollama Windows runtime URL (pin a version for reproducibility).
-
 .EXAMPLE
-  pwsh -File scripts\build-windows-on-windows.ps1
+  powershell -ExecutionPolicy Bypass -File scripts\build-windows-on-windows.ps1
 .EXAMPLE
-  powershell -ExecutionPolicy Bypass -File scripts\build-windows-on-windows.ps1 -Force
+  powershell -ExecutionPolicy Bypass -File scripts\build-windows-on-windows.ps1 -SkipModels
 #>
 [CmdletBinding()]
 param(
   [switch]$Force,
-  [switch]$RefreshOllama,
-  [switch]$SkipModels, # NEW distribution: installer only — models ship as per-model
-                       # release assets built by scripts/package-model-assets.py;
-                       # the operator extracts chosen model zip(s) + the core
-                       # (bge-m3) zip into resources\models after install.
-  [switch]$Portable,   # build portable app+models zips instead of an NSIS installer
-  # NVIDIA GPU runtime to ship inside the bundled ollama (lib\ollama\cuda_*).
-  # 'cuda_v12' (default) works with older drivers too; 'none' = CPU-only bundle
-  # (the old behaviour). AMD ROCm/HIP is never shipped. Both CUDA sets together
-  # are ~2 GB, too close to GitHub's 2 GB/file limit for the installer.
-  [ValidateSet('none', 'cuda_v12', 'cuda_v13')] [string]$Cuda = 'cuda_v12',
-  [int]$SplitSizeMB = 1900,
-  [string]$OllamaUrl = 'https://github.com/ollama/ollama/releases/latest/download/ollama-windows-amd64.zip'
+  [switch]$RefreshLlama,
+  [switch]$SkipModels, # Installer only — models ship as standalone GGUF assets
+                       # built by scripts/package-model-assets.py.
+  [switch]$Portable,   # Build portable app+models zips instead of an NSIS installer
+  [ValidateSet('none', 'cuda-12.4', 'cuda-13.5')] [string]$Cuda = 'cuda-12.4',
+  [string]$LlamaTag = '',
+  [int]$SplitSizeMB = 1900
 )
 
 $ErrorActionPreference = 'Stop'
@@ -71,11 +57,10 @@ $CacheDir  = Join-Path $Root '.build-cache'
 $Resources = Join-Path $Root 'resources'
 $ModelsDir = Join-Path $Resources 'models'
 $DocsDir   = Join-Path $Resources 'documents'
-$OllamaDir = Join-Path $Resources 'ollama'
+$LlamaDir  = Join-Path $Resources 'llama'
 $PkgDir    = Join-Path $Root 'packages\aristo-agent'
 $AppZip    = Join-Path $Dist 'Aristo-Windows-app.zip'
 $ModelsZip = Join-Path $Dist 'Aristo-Windows-models.zip'
-$OllamaZip = Join-Path $CacheDir 'ollama-windows-amd64.zip'
 
 function Info($m) { Write-Host "==> $m" -ForegroundColor Cyan }
 function Ok  ($m) { Write-Host "    $m" -ForegroundColor Green }
@@ -84,17 +69,15 @@ function Die ($m) { Write-Host "ERROR: $m" -ForegroundColor Red; exit 1 }
 
 # ── Helpers ───────────────────────────────────────────────────────────────────
 
-# Create a STORED (uncompressed) zip. Store, not deflate: model blobs are
-# incompressible gguf, so deflate just burns CPU. Uses .NET ZipArchive directly
-# (not Compress-Archive, which throws "Stream was too long" on >2 GB entries);
-# ZipArchive enables Zip64 automatically for the multi-GB model blob.
+# Create a STORED (uncompressed) zip. Store, not deflate: GGUF weights are
+# incompressible, so deflate just burns CPU. Uses .NET ZipArchive directly.
 function New-StoredZip {
   param(
     [Parameter(Mandatory)] [string]   $OutFile,
-    [Parameter(Mandatory)] [string]   $SourceDir,   # directory to walk
-    [string]                          $ArcPrefix,   # path prefix inside the zip
-    [string[]]                        $ExcludeDirs = @(),  # absolute paths to skip
-    [string[]]                        $IncludeFiles = $null  # if set: zip ONLY these files (under SourceDir)
+    [Parameter(Mandatory)] [string]   $SourceDir,
+    [string]                          $ArcPrefix,
+    [string[]]                        $ExcludeDirs = @(),
+    [string[]]                        $IncludeFiles = $null
   )
   Add-Type -AssemblyName System.IO.Compression | Out-Null
   if (Test-Path $OutFile) { Remove-Item $OutFile -Force }
@@ -156,12 +139,6 @@ function Get-SizeStr($path) {
   if ($mb -ge 1024) { '{0:N2} GB' -f ($mb / 1024) } else { '{0:N0} MB' -f $mb }
 }
 
-# electron-builder downloads a "winCodeSign" helper and extracts it; that archive
-# contains macOS symlinks whose extraction on Windows needs admin / Developer Mode
-# (else: "Cannot create symbolic link: A required privilege is not held"). We don't
-# sign and don't need the darwin/linux parts, so pre-seed the cache WITHOUT them so
-# electron-builder finds a complete dir and skips its own (failing) extraction.
-# Idempotent and best-effort. Version is pinned by electron-builder; bump if it changes.
 function Initialize-WinCodeSignCache {
   param([string]$Version = '2.6.0')
   $cacheRoot = Join-Path $env:LOCALAPPDATA 'electron-builder\Cache\winCodeSign'
@@ -186,6 +163,60 @@ function Initialize-WinCodeSignCache {
   }
 }
 
+# Resolve a GGUF model (including shards if split) inside resources\models.
+function Find-GgufFiles {
+  param([string]$ConfiguredFile, [string]$Hint, [string]$ExcludeHint = '')
+  if (-not (Test-Path $ModelsDir)) { return @() }
+  $primary = $null
+  if ($ConfiguredFile) {
+    $exact = Join-Path $ModelsDir $ConfiguredFile
+    if (Test-Path $exact) { $primary = Get-Item -LiteralPath $exact }
+  }
+  if (-not $primary) {
+    $cands = Get-ChildItem -Path $ModelsDir -File -Filter '*.gguf' | Sort-Object Name
+    foreach ($c in $cands) {
+      $lc = $c.Name.ToLowerInvariant()
+      if ($lc.Contains('mmproj')) { continue }
+      if ($ExcludeHint -and $lc.Contains($ExcludeHint.ToLowerInvariant())) { continue }
+      if ($lc -match '-(\d{5})-of-\d{5}\.gguf$' -and $Matches[1] -ne '00001') { continue }
+      if ($lc.Contains($Hint.ToLowerInvariant())) { $primary = $c; break }
+    }
+  }
+  if (-not $primary) { return @() }
+  if ($primary.Name -match '^(.*)-\d{5}-of-\d{5}\.gguf$') {
+    $prefix = $Matches[1] + '-'
+    return @(Get-ChildItem -Path $ModelsDir -File -Filter '*.gguf' |
+      Where-Object { $_.Name.StartsWith($prefix, [System.StringComparison]::OrdinalIgnoreCase) } |
+      Sort-Object Name | Select-Object -ExpandProperty FullName)
+  }
+  return @($primary.FullName)
+}
+
+function Resolve-LlamaReleaseTag {
+  if ($LlamaTag) { return $LlamaTag }
+  $headers = @{ 'User-Agent' = 'aristo-build'; Accept = 'application/vnd.github+json' }
+  $rels = Invoke-RestMethod -Uri 'https://api.github.com/repos/ggml-org/llama.cpp/releases?per_page=10' -Headers $headers
+  $match = $rels | Where-Object { $_.tag_name -match '^b\d+$' } | Select-Object -First 1
+  if (-not $match) { Die 'Could not resolve latest ggml-org/llama.cpp release tag. Pass -LlamaTag explicitly.' }
+  return $match.tag_name
+}
+
+function Expand-LlamaZip {
+  param([string]$ZipPath, [string]$DestDir)
+  Add-Type -AssemblyName System.IO.Compression.FileSystem | Out-Null
+  $zip = [System.IO.Compression.ZipFile]::OpenRead($ZipPath)
+  try {
+    foreach ($e in $zip.Entries) {
+      if ($e.FullName.EndsWith('/')) { continue }
+      $leaf = [System.IO.Path]::GetFileName($e.FullName)
+      if ($leaf -eq 'llama-server.exe' -or $leaf -like '*.dll') {
+        $dest = Join-Path $DestDir $leaf
+        [System.IO.Compression.ZipFileExtensions]::ExtractToFile($e, $dest, $true)
+      }
+    }
+  } finally { $zip.Dispose() }
+}
+
 # ── Pre-flight ────────────────────────────────────────────────────────────────
 if ($env:OS -ne 'Windows_NT') { Die 'This script must run on Windows. For a macOS cross-build use scripts/build-windows.sh.' }
 foreach ($exe in 'node', 'npm', 'npx') {
@@ -193,128 +224,82 @@ foreach ($exe in 'node', 'npm', 'npx') {
 }
 New-Item -ItemType Directory -Force -Path $CacheDir, $Dist | Out-Null
 
-if (-not $Force -and (Test-Path $AppZip) -and (Test-Path $ModelsZip)) {
+if (-not $Force -and $Portable -and (Test-Path $AppZip) -and (Test-Path $ModelsZip)) {
   Info 'Bundles already exist (use -Force to rebuild):'
   Ok ("{0}  ({1})" -f $AppZip,    (Get-SizeStr $AppZip))
   Ok ("{0}  ({1})" -f $ModelsZip, (Get-SizeStr $ModelsZip))
   exit 0
 }
 
-# Free space (build needs ~15 GB headroom for node_modules + dist + zips).
 $drive = (Get-Item $Root).PSDrive
 $freeGB = [math]::Floor($drive.Free / 1GB)
 if ($freeGB -lt 15) { Warn "only ${freeGB} GB free on $($drive.Name): — build needs ~15 GB headroom." }
 
-# Agent package must exist and be wired into electron-builder "files", or the
-# app will boot but every question returns 503 (no fallback by design).
 if (-not (Test-Path (Join-Path $PkgDir 'package.json'))) { Die "agent package missing: $PkgDir" }
 $buildCfg = (Get-Content (Join-Path $Root 'package.json') -Raw | ConvertFrom-Json).build
 if (-not ($buildCfg.files -contains 'packages/**/*')) {
-  Die 'package.json build.files is missing "packages/**/*" — the agent package would not be bundled. Add it and re-run.'
+  Die 'package.json build.files is missing "packages/**/*" — the agent package would not be bundled.'
 }
-$pkgJson  = Get-Content (Join-Path $PkgDir 'package.json') -Raw | ConvertFrom-Json
-$modelId  = $pkgJson.model.id
-# The agent ALSO uses an embedding model (semantic-retrieval supplement) declared in
-# the package's `embed_model` block. It is a SECOND model the bundle must ship — the
-# app hardcodes nothing, so if it isn't staged the semantic feature silently no-ops.
-$embedId  = $pkgJson.embed_model.id
+$pkgJson   = Get-Content (Join-Path $PkgDir 'package.json') -Raw | ConvertFrom-Json
+$modelId   = $pkgJson.model.id
+$modelFile = $pkgJson.model.file
+$embedId   = $pkgJson.embed_model.id
+$embedFile = $pkgJson.embed_model.file
 
-# Confirm a model id has a staged manifest in resources\models; Warn (don't Die) if not.
-function Test-ModelStaged {
-  param([string]$Id, [string]$Kind)
-  if (-not $Id) { return }
-  $n, $t = $Id -split ':', 2
-  if (-not $t) { $t = 'latest' }
-  $mf = Join-Path $ModelsDir ("manifests\registry.ollama.ai\library\{0}\{1}" -f $n, $t)
-  if (Test-Path $mf) { Ok ("{0} model staged: {1}" -f $Kind, $Id) }
-  else {
-    Warn "$Kind model '$Id' not found in resources\models (looked for $mf)."
-    Warn "  Stage it with: OLLAMA_MODELS=$ModelsDir ollama pull $Id"
-  }
-}
-
-# Staged runtime resources (gitignored — must be present locally before building).
 if (-not (Test-Path $DocsDir) -or -not (Get-ChildItem $DocsDir -File -Recurse -ErrorAction SilentlyContinue)) {
-  Warn "resources\documents is empty — the bundle will ship with NO documents to answer from."
-}
-if (-not (Test-Path (Join-Path $ModelsDir 'blobs'))) { Die "no model store at $ModelsDir (need blobs\ + manifests\)." }
-Test-ModelStaged -Id $modelId -Kind 'agent'       # required: no model => every question 503-degrades
-Test-ModelStaged -Id $embedId -Kind 'embedding'   # supplement: missing => semantic retrieval no-ops
-# Alternate agentic models (package agentic_models): selectable in the UI — a missing
-# one just won't load when picked, but ship what the package declares (NOTE: the Z4
-# candidates qwen3:30b-a3b + gemma4:26b-a4b-it-qat add ~35GB to the bundle).
-foreach ($altId in @($pkgJson.agentic_models)) {
-  if ($altId -and $altId -ne $modelId) { Test-ModelStaged -Id $altId -Kind 'agentic-alt' }
+  Warn 'resources\documents is empty — the bundle will ship with NO documents to answer from.'
 }
 
-# The model store ships ONLY the models the agent package names (model.id,
-# embed_model, agentic_models, gpu_model) that are staged locally: their manifests
-# plus the blobs those manifests reference. Anything else pulled into
-# resources\models (experiments, models dropped from the menu) stays out.
-function Get-ModelStoreFiles {
-  param([string[]]$Ids)
-  $files = New-Object System.Collections.Generic.List[string]
-  $seen  = @{}
-  foreach ($id in ($Ids | Where-Object { $_ } | Select-Object -Unique)) {
-    $n, $t = $id -split ':', 2
-    if (-not $t) { $t = 'latest' }
-    $mf = Join-Path $ModelsDir ("manifests\registry.ollama.ai\library\{0}\{1}" -f $n, $t)
-    if (-not (Test-Path $mf)) { continue }
-    $files.Add($mf)
-    $m = Get-Content $mf -Raw | ConvertFrom-Json
-    foreach ($d in @($m.config.digest) + @($m.layers | ForEach-Object { $_.digest })) {
-      if (-not $d -or $seen.ContainsKey($d)) { continue }
-      $seen[$d] = $true
-      $blob = Join-Path $ModelsDir ("blobs\" + ($d -replace ':', '-'))
-      if (-not (Test-Path $blob)) { Die "model '$id': blob $d is missing from resources\models\blobs." }
-      $files.Add($blob)
-    }
-    Ok ("model store: {0}" -f $id)
-  }
-  return ,$files.ToArray()
+$chatFiles  = Find-GgufFiles -ConfiguredFile $modelFile -Hint 'qwen3.8' -ExcludeHint $embedId
+$embedFiles = Find-GgufFiles -ConfiguredFile $embedFile -Hint $embedId
+if ($chatFiles.Count -gt 0)  { Ok ("chat model staged: {0}" -f (($chatFiles | ForEach-Object { Split-Path $_ -Leaf }) -join ', ')) }
+else { Warn "chat model '$modelId' ($modelFile) not found in $ModelsDir." }
+if ($embedFiles.Count -gt 0) { Ok ("embedding model staged: {0}" -f (($embedFiles | ForEach-Object { Split-Path $_ -Leaf }) -join ', ')) }
+else { Warn "embedding model '$embedId' ($embedFile) not found in $ModelsDir." }
+
+$shipFiles = @($chatFiles) + @($embedFiles)
+if (-not $SkipModels -and $shipFiles.Count -eq 0) {
+  Die "No GGUF models found in $ModelsDir (place $modelFile and $embedFile there, or pass -SkipModels)."
 }
-$shipIds = @($modelId, $embedId) + @($pkgJson.agentic_models) + @($pkgJson.gpu_model.id)
 
-Info "Build plan: model='$modelId', embed='$embedId', gpu='$($pkgJson.gpu_model.id)', cuda='$Cuda', docs='$DocsDir', out='$Dist'"
+$tag = Resolve-LlamaReleaseTag
+Info "Build plan: runtime='llama.cpp $tag ($Cuda)', model='$modelId', embed='$embedId', docs='$DocsDir', out='$Dist'"
 
-# ── 1. Windows ollama runtime (CPU-only) ──────────────────────────────────────
-Info '[1/5] Preparing Windows ollama runtime'
-if ($RefreshOllama -or -not (Test-Path $OllamaZip)) {
-  Ok "downloading $OllamaUrl"
-  Invoke-WebRequest -Uri $OllamaUrl -OutFile $OllamaZip
+# ── 1. Windows llama.cpp runtime ──────────────────────────────────────────────
+Info '[1/5] Preparing Windows llama.cpp runtime'
+$binAsset = if ($Cuda -eq 'none') { "llama-$tag-bin-win-cpu-x64.zip" } else { "llama-$tag-bin-win-$Cuda-x64.zip" }
+$binUrl   = "https://github.com/ggml-org/llama.cpp/releases/download/$tag/$binAsset"
+$binZip   = Join-Path $CacheDir $binAsset
+
+if ($RefreshLlama -or -not (Test-Path $binZip)) {
+  Ok "downloading $binUrl"
+  Invoke-WebRequest -Uri $binUrl -OutFile $binZip
 } else {
-  Ok "using cached $OllamaZip"
+  Ok "using cached $binZip"
 }
-# Extract ollama.exe, vc_redist, and lib\ollama: the CPU backends always, plus the
-# ONE CUDA runtime chosen by -Cuda (so a machine with an NVIDIA GPU, e.g. a 24 GB
-# card running the package's gpu_model, uses it). ROCm/HIP and the other CUDA
-# set are skipped — GPU blobs are huge.
-New-Item -ItemType Directory -Force -Path $OllamaDir | Out-Null
-# Drop CUDA sets left from an earlier build with a different -Cuda choice.
-Get-ChildItem (Join-Path $OllamaDir 'lib\ollama') -Directory -Filter 'cuda_*' -ErrorAction SilentlyContinue |
-  Where-Object { $_.Name -ne $Cuda } | Remove-Item -Recurse -Force
-Add-Type -AssemblyName System.IO.Compression.FileSystem | Out-Null
-$zip = [System.IO.Compression.ZipFile]::OpenRead($OllamaZip)
-try {
-  $gpu = @('*cuda*', '*cublas*', '*cudart*', '*rocm*', '*hip*', '*roc*')
-  foreach ($e in $zip.Entries) {
-    if ($e.FullName.EndsWith('/')) { continue }
-    $n = $e.FullName
-    $keep = ($n -eq 'ollama.exe') -or ($n -eq 'vc_redist.x64.exe') -or ($n -like 'lib/ollama/*')
-    if (-not $keep) { continue }
-    $isGpu = $false; foreach ($g in $gpu) { if ($n -like $g) { $isGpu = $true; break } }
-    if ($isGpu -and -not ($Cuda -ne 'none' -and $n -like "lib/ollama/$Cuda/*")) { continue }
-    $dest = Join-Path $OllamaDir ($n -replace '/', '\')
-    New-Item -ItemType Directory -Force -Path (Split-Path $dest) | Out-Null
-    [System.IO.Compression.ZipFileExtensions]::ExtractToFile($e, $dest, $true)
-  }
-} finally { $zip.Dispose() }
-if (-not (Test-Path (Join-Path $OllamaDir 'ollama.exe'))) { Die 'ollama.exe was not extracted — check the runtime URL.' }
-Ok ("ollama runtime: {0}" -f (Get-SizeStr (Join-Path $OllamaDir 'ollama.exe')))
+
+if (Test-Path $LlamaDir) { Remove-Item $LlamaDir -Recurse -Force }
+New-Item -ItemType Directory -Force -Path $LlamaDir | Out-Null
+Expand-LlamaZip -ZipPath $binZip -DestDir $LlamaDir
+
 if ($Cuda -ne 'none') {
-  if (-not (Test-Path (Join-Path $OllamaDir "lib\ollama\$Cuda"))) { Die "-Cuda $Cuda was requested but lib/ollama/$Cuda is not in the ollama zip." }
-  Ok "NVIDIA GPU runtime included: $Cuda"
-} else { Ok 'CPU-only runtime (no CUDA)' }
+  $cudartAsset = "cudart-llama-bin-win-$Cuda-x64.zip"
+  $cudartUrl   = "https://github.com/ggml-org/llama.cpp/releases/download/$tag/$cudartAsset"
+  $cudartZip   = Join-Path $CacheDir "$tag-$cudartAsset"
+  if ($RefreshLlama -or -not (Test-Path $cudartZip)) {
+    Ok "downloading $cudartUrl"
+    Invoke-WebRequest -Uri $cudartUrl -OutFile $cudartZip
+  } else {
+    Ok "using cached $cudartZip"
+  }
+  Expand-LlamaZip -ZipPath $cudartZip -DestDir $LlamaDir
+}
+
+if (-not (Test-Path (Join-Path $LlamaDir 'llama-server.exe'))) {
+  Die 'llama-server.exe was not extracted — check the llama.cpp release archive.'
+}
+$dllCount = (Get-ChildItem -Path $LlamaDir -Filter '*.dll' -ErrorAction SilentlyContinue).Count
+Ok ("llama-server runtime: {0}, {1} DLLs ({2})" -f (Get-SizeStr (Join-Path $LlamaDir 'llama-server.exe')), $dllCount, $Cuda)
 
 # ── 2. Install dependencies (pulls the Windows canvas binary) ──────────────────
 Info '[2/5] npm install (fetches @napi-rs/canvas-win32-x64-msvc)'
@@ -323,12 +308,12 @@ try {
   npm install --no-audit --no-fund
   if ($LASTEXITCODE -ne 0) { Die 'npm install failed.' }
 
-  # ── 3. Next.js static export + electron-builder (unpacked) ─────────────────
+  # ── 3. Next.js static export + electron-builder ────────────────────────────
   Info '[3/5] next build'
   npx next build
   if ($LASTEXITCODE -ne 0) { Die 'next build failed.' }
 
-  Initialize-WinCodeSignCache   # avoid the symlink-privilege failure on locked-down Windows
+  Initialize-WinCodeSignCache
   if (Test-Path $Unpacked) { Remove-Item $Unpacked -Recurse -Force }
   if ($Portable) {
     Info '[4/5] electron-builder --win --x64 --dir (portable)'
@@ -341,41 +326,41 @@ try {
   if ($LASTEXITCODE -ne 0) { Die 'electron-builder failed.' }
 } finally { Pop-Location }
 
-if (-not (Test-Path $Unpacked)) { Die "dist\win-unpacked was not produced." }
+if (-not (Test-Path $Unpacked)) { Die 'dist\win-unpacked was not produced.' }
 
-# ── 3b. Regression guards (the two bugs this script exists to prevent) ─────────
+# ── 3b. Regression guards ─────────────────────────────────────────────────────
 Info 'Verifying the bundle'
 $canvas = Get-ChildItem -Path (Join-Path $Unpacked 'resources\app.asar.unpacked') -Recurse -Filter 'skia.win32-x64-msvc.node' -ErrorAction SilentlyContinue | Select-Object -First 1
-if (-not $canvas) { Die 'canvas Windows binary (skia.win32-x64-msvc.node) is NOT in the bundle — PDF support and startup would break. Was this built on Windows?' }
+if (-not $canvas) { Die 'canvas Windows binary (skia.win32-x64-msvc.node) is NOT in the bundle.' }
 Ok "canvas win32 binary present: $($canvas.FullName.Substring($Unpacked.Length+1))"
-# Agent package travels inside app.asar; confirm the asar exists and is non-trivial.
 $asar = Join-Path $Unpacked 'resources\app.asar'
 if (-not (Test-Path $asar)) { Die 'resources\app.asar missing from the bundle.' }
 Ok ("app.asar present: {0}" -f (Get-SizeStr $asar))
+$bundledLlama = Join-Path $Unpacked 'resources\llama\llama-server.exe'
+if (-not (Test-Path $bundledLlama)) { Die 'resources\llama\llama-server.exe missing from the bundle.' }
+Ok ("bundled llama-server.exe present: {0}" -f (Get-SizeStr $bundledLlama))
 
-# ── 4. Zip: app (no models) + models, split models for GitHub ─────────────────
-# ---- Package & split for GitHub's 2 GB/file limit ----
+# ── 4. Zip: app + GGUF models, split for GitHub's 2 GB/file limit ────────────
 if ($Portable) {
   Info '[5/5] Creating portable zip(s)'
   Ok 'app zip (no models)...'
   New-StoredZip -OutFile $AppZip -SourceDir $Unpacked -ArcPrefix 'win-unpacked'
   Ok ("{0}  ({1})" -f (Split-Path $AppZip -Leaf), (Get-SizeStr $AppZip))
-  Ok 'models zip...'
-  New-StoredZip -OutFile $ModelsZip -SourceDir $ModelsDir -ArcPrefix 'win-unpacked/resources/models' -IncludeFiles (Get-ModelStoreFiles $shipIds)
-  Ok ("{0}  ({1})" -f (Split-Path $ModelsZip -Leaf), (Get-SizeStr $ModelsZip))
-  $parts = @()
-  if ($SplitSizeMB -gt 0 -and (Get-Item $ModelsZip).Length -gt ([int64]$SplitSizeMB * 1MB)) {
-    Ok ("splitting models zip into <{0} MB parts..." -f $SplitSizeMB)
-    Get-ChildItem -Path $Dist -Filter 'Aristo-Windows-models.zip.part*' -ErrorAction SilentlyContinue | Remove-Item -Force
-    $parts = Split-IntoParts -Path $ModelsZip -ChunkMB $SplitSizeMB
-    foreach ($p in $parts) { Ok ("  {0}  ({1})" -f (Split-Path $p -Leaf), (Get-SizeStr $p)) }
+  if (-not $SkipModels) {
+    Ok 'models zip...'
+    New-StoredZip -OutFile $ModelsZip -SourceDir $ModelsDir -ArcPrefix 'win-unpacked/resources/models' -IncludeFiles $shipFiles
+    Ok ("{0}  ({1})" -f (Split-Path $ModelsZip -Leaf), (Get-SizeStr $ModelsZip))
+    if ($SplitSizeMB -gt 0 -and (Get-Item $ModelsZip).Length -gt ([int64]$SplitSizeMB * 1MB)) {
+      Ok ("splitting models zip into <{0} MB parts..." -f $SplitSizeMB)
+      Get-ChildItem -Path $Dist -Filter 'Aristo-Windows-models.zip.part*' -ErrorAction SilentlyContinue | Remove-Item -Force
+      $parts = Split-IntoParts -Path $ModelsZip -ChunkMB $SplitSizeMB
+      foreach ($p in $parts) { Ok ("  {0}  ({1})" -f (Split-Path $p -Leaf), (Get-SizeStr $p)) }
+    }
   }
   Write-Host ''
   Write-Host 'Build complete (portable)' -ForegroundColor Green
-  Ok ("{0}  ({1})" -f $AppZip,    (Get-SizeStr $AppZip))
-  Ok ("{0}  ({1})" -f $ModelsZip, (Get-SizeStr $ModelsZip))
-  Write-Host ''
-  Write-Host 'On the target: extract the app zip, (reassemble &) extract the models zip into the SAME folder, then run win-unpacked\Aristo.exe' -ForegroundColor Cyan
+  Ok ("{0}  ({1})" -f $AppZip, (Get-SizeStr $AppZip))
+  if (-not $SkipModels) { Ok ("{0}  ({1})" -f $ModelsZip, (Get-SizeStr $ModelsZip)) }
 }
 else {
   Info '[5/5] Building model parts for the installer'
@@ -386,33 +371,21 @@ else {
     Write-Host ''
     Write-Host 'Build complete (installer, NO models — standalone distribution)' -ForegroundColor Green
     Write-Host 'Release / install:' -ForegroundColor Cyan
-    Write-Host ("  - Upload {0} plus the per-model assets from scripts/package-model-assets.py" -f $setup.Name)
-    Write-Host '    (Aristo-model-<name>.zip[.partNN] + Aristo-model-core-embeddings.zip + .sha256).'
-    Write-Host '  - Operator: run the installer, then extract the CORE zip and the chosen'
-    Write-Host '    model zip(s) into <install>esources\models and restart Aristo.'
-    Write-Host '    The model picker shows all menu models; uninstalled ones are greyed.'
+    Write-Host ("  - Upload {0} plus the GGUF assets from scripts/package-model-assets.py" -f $setup.Name)
+    Write-Host '    (Aristo-model-qwen3.8-27b.zip[.partNN] + Aristo-model-core-embeddings.zip + .sha256).'
+    Write-Host '  - Operator: run the installer, then extract both model zips into <install>\resources\models.'
     return
   }
-  # Model store -> stored zip (entries: blobs/.., manifests/..), then split into the
-  # parts the installer assembles next to itself. Always split so part00 exists.
-  Ok 'model zip (store)...'
-  New-StoredZip -OutFile $ModelsZip -SourceDir $ModelsDir -ArcPrefix '' -IncludeFiles (Get-ModelStoreFiles $shipIds)
+  Ok 'model zip (GGUF)...'
+  New-StoredZip -OutFile $ModelsZip -SourceDir $ModelsDir -ArcPrefix '' -IncludeFiles $shipFiles
   $chunk = if ($SplitSizeMB -gt 0) { $SplitSizeMB } else { 1900 }
   Ok ("splitting model zip into <{0} MB parts..." -f $chunk)
   Get-ChildItem -Path $Dist -Filter 'Aristo-Windows-models.zip.part*' -ErrorAction SilentlyContinue | Remove-Item -Force
   $parts = Split-IntoParts -Path $ModelsZip -ChunkMB $chunk
-  Remove-Item $ModelsZip -Force   # ship only the parts
+  Remove-Item $ModelsZip -Force
   foreach ($p in $parts) { Ok ("  {0}  ({1})" -f (Split-Path $p -Leaf), (Get-SizeStr $p)) }
   Write-Host ''
   Write-Host 'Build complete (installer)' -ForegroundColor Green
   Ok ("{0}  ({1})" -f $setup.Name, (Get-SizeStr $setup.FullName))
   Ok ("model parts: {0}" -f $parts.Count)
-  Write-Host ''
-  Write-Host 'Release / install:' -ForegroundColor Cyan
-  Write-Host '  - Upload to the SAME GitHub release:'
-  Write-Host ("      {0}" -f $setup.Name)
-  Write-Host '      Aristo-Windows-models.zip.part00, .part01, ...'
-  Write-Host '  - The user downloads ALL of them into ONE folder and runs the installer.'
-  Write-Host '    It assembles the model parts and installs Aristo (model + app) with a'
-  Write-Host '    desktop + Start Menu shortcut and an uninstaller.'
 }

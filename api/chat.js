@@ -3,291 +3,34 @@ const path = require('path')
 const fs = require('fs')
 const os = require('os')
 const crypto = require('crypto')
-const { createOllama } = require('ollama-ai-provider')
 const { createLearning } = require('./learning')
-const { streamText, generateText, wrapLanguageModel, extractReasoningMiddleware, jsonSchema, pipeDataStreamToResponse, formatDataStreamPart } = require('ai')
-
-// Like the AI SDK's smoothStream, but paces BOTH the answer (`text-delta`) and
-// the reasoning (`reasoning`) word-by-word. smoothStream only smooths text, so
-// thinking would otherwise arrive in one burst (the provider runs non-streaming
-// under simulateStreaming, so everything lands at once). Buffers per chunk type
-// and flushes when the type switches (reasoning → answer).
-function smoothBoth({ delayInMs = 18 } = {}) {
-  const WORD = /\S+\s+/m
-  const detect = (buf) => { const m = WORD.exec(buf); return m ? buf.slice(0, m.index) + m[0] : null }
-  return () => {
-    let buffer = ''
-    let type = null
-    const wait = (ms) => (ms > 0 ? new Promise((r) => setTimeout(r, ms)) : Promise.resolve())
-    return new TransformStream({
-      async transform(chunk, controller) {
-        if (chunk.type !== 'text-delta' && chunk.type !== 'reasoning') {
-          if (buffer) { controller.enqueue({ type, textDelta: buffer }); buffer = '' }
-          controller.enqueue(chunk)
-          return
-        }
-        if (type && chunk.type !== type && buffer) { controller.enqueue({ type, textDelta: buffer }); buffer = '' }
-        type = chunk.type
-        buffer += chunk.textDelta
-        let match
-        while ((match = detect(buffer)) != null) {
-          controller.enqueue({ type, textDelta: match })
-          buffer = buffer.slice(match.length)
-          await wait(delayInMs)
-        }
-      },
-      flush(controller) {
-        if (buffer) controller.enqueue({ type, textDelta: buffer })
-      },
-    })
-  }
-}
+const { pipeDataStreamToResponse, formatDataStreamPart } = require('ai')
 const mammoth = require('mammoth')
 const { PDFParse } = require('pdf-parse')
 
 const { availableMemory } = require('./available-memory')
-const { loadPackage, resolveOllamaModel } = require('./agent-package')
-const { detectGpu } = require('./gpu-detect')
+const { loadPackage, ggufTotalSize } = require('./agent-package')
 
-// The app talks ONLY to its own bundled Ollama, which the launcher (main.js /
-// start-server.js) starts on a private port and serves from resources/models.
-// We deliberately do NOT use the system default port (11434): if the user has a
-// system-installed Ollama running there, the app must never fall back to it or
-// to its models. The launcher passes the port via ARISTO_OLLAMA_PORT; the
-// default here matches the launcher's default so the two never drift.
-const OLLAMA_PORT = process.env.ARISTO_OLLAMA_PORT || '11435'
-const OLLAMA_BASE = `http://localhost:${OLLAMA_PORT}`
+// The app talks ONLY to its own bundled llama-server instances, which the
+// launcher (main.js / start-server.js) starts on private localhost ports:
+//   - LLAMA_PORT (default 11435): chat model (qwen3.8-27b)
+//   - LLAMA_EMBED_PORT (default 11436): embedding model (bge-m3)
+const LLAMA_PORT = process.env.ARISTO_LLAMA_PORT || '11435'
+const LLAMA_BASE = `http://127.0.0.1:${LLAMA_PORT}`
+const LLAMA_EMBED_PORT = process.env.ARISTO_LLAMA_EMBED_PORT || '11436'
+const LLAMA_EMBED_BASE = `http://127.0.0.1:${LLAMA_EMBED_PORT}`
 
-// Optional per-machine CPU thread override → Ollama's options.num_thread. LEFT
-// UNSET by default: Ollama's own default (≈ half the logical cores) is already
-// near-optimal, and the best value is hardware-specific — on a hybrid CPU
-// (few fast P-cores + many slow E-cores) OVER-subscribing the E-cores REGRESSES
-// generation (measured: 10–12 threads dropped an i7-1255U from ~8 to ~5 tok/s,
-// while 8 was best). So we never bake in a number; tune it per target machine
-// with the aristo-tps-bench skill and set ARISTO_NUM_THREAD only if it wins there.
-const NUM_THREAD = parseInt(process.env.ARISTO_NUM_THREAD, 10) || undefined
-
-// The model is the one pinned by the agent package, served from the bundled
-// models directory. It is resolved lazily on the first request because the
-// bundled Ollama may not be up yet when this module loads. The only automatic
-// choice is the package's gpu_model, on a machine with a large enough NVIDIA GPU;
-// otherwise it is model.id (or an installed allowlisted model if that is absent).
-let currentModel = null
-// Flips true once the model is warmed up (loaded into memory) at startup, so the UI
-// can show a loading state and block input until the first question will be fast.
-let modelReady = false
-// Why currentModel was chosen at startup, for the UI's startup message:
-// { reason: 'gpu' | 'default' | 'fallback', gpu: { name, vramGB } | null }
-let modelPick = null
-// Set to a human-readable reason when warm-up fails (e.g. out of memory) so the UI
-// can show the truth instead of a perpetual "loading" or a generic error.
-let modelError = null
-
-// If the model won't fit in free RAM, return a clear message (mirrors the
-// memory-aware error the /models/select endpoint already gives the UI).
-async function memoryHint(model) {
-  try {
-    const tags = await (await fetch(`${OLLAMA_BASE}/api/tags`)).json()
-    const m = (tags.models || []).find(x => x.name === model || x.model === model)
-    const free = availableMemory()
-    if (m && m.size && free && m.size > free) {
-      return `The "${model}" model needs ~${(m.size / 1e9).toFixed(1)} GB but only ~${(free / 1e9).toFixed(1)} GB RAM is free. Close other apps and try again.`
-    }
-  } catch { /* ignore — fall back to a generic message */ }
-  return null
-}
-
-async function pickGpuModel(installedModels) {
-  const want = AGENT?.gpu_model
-  if (!want?.id) return null
-  const gpu = await detectGpu()
-  modelPick = { reason: 'default', gpu: gpu ? { name: gpu.name, vramGB: Math.round(gpu.vramGB * 10) / 10 } : null }
-  if (!gpu) {
-    console.log('[api] no NVIDIA GPU detected; using the CPU default model')
-    return null
-  }
-  const minGB = want.min_vram_gb ?? 0
-  if (gpu.vramGB < minGB) {
-    console.log(`[api] GPU ${gpu.name} has ${gpu.vramGB.toFixed(1)} GB VRAM (< ${minGB} GB); using the CPU default model`)
-    return null
-  }
-  const id = resolveOllamaModel(installedModels, want.id)
-  if (!id) {
-    console.log(`[api] GPU ${gpu.name} (${gpu.vramGB.toFixed(1)} GB) detected, but ${want.id} is not installed; using the default model`)
-    return null
-  }
-  console.log(`[api] GPU ${gpu.name} (${gpu.vramGB.toFixed(1)} GB VRAM) detected; using GPU model: ${id}`)
-  modelPick.reason = 'gpu'
-  return id
-}
-
-async function ensureCurrentModel() {
-  if (currentModel) return currentModel
-  try {
-    const res = await fetch(`${OLLAMA_BASE}/api/tags`)
-    const data = await res.json()
-    // Only ever use the model the agent package pins, served from the bundled
-    // models dir. If it is missing, surface that — never substitute a different
-    // (e.g. system-installed) model.
-    const fromPkg = resolveOllamaModel(data.models || [], AGENT?.model?.id)
-    // GPU machines: if the package declares a gpu_model, an NVIDIA GPU with
-    // enough VRAM is present and that model is installed, start with it.
-    const gpuPick = await pickGpuModel(data.models || [])
-    if (gpuPick) {
-      currentModel = gpuPick
-    } else if (fromPkg) {
-      currentModel = fromPkg
-      console.log(`[api] using agent-package model: ${currentModel}`)
-    } else {
-      // Models ship as standalone release assets — the user may have installed a
-      // DIFFERENT allowlisted model than the package default. Fall back to any
-      // installed allowlisted model (never to an arbitrary system model).
-      const installed = new Set((data.models || []).map(m => m.name))
-      const alt = (AGENT?.agentic_models || []).find(id => installed.has(id))
-      if (alt) {
-        currentModel = alt
-        console.log(`[api] package default absent; using installed allowlisted model: ${currentModel}`)
-        modelPick = { ...(modelPick || { gpu: null }), reason: 'fallback' }
-      } else {
-        modelError = `No allowlisted model installed. Download one of the model packages (${(AGENT?.agentic_models || []).join(', ')}) from the release and extract it into resources/models.`
-        console.error(`[api] ${modelError}`)
-      }
-    }
-  } catch (err) {
-    console.error('[api] could not reach the bundled Ollama:', err.message)
-  }
-  return currentModel
-}
 const DOCS_PATH = process.env.DOCS_PATH || path.join(__dirname, '../resources/documents')
-// gemma-4-e4b (and other Ollama thinking models) return their reasoning in a
-// SEPARATE `message.thinking` field — there are no <think> tags in the content,
-// and ollama-ai-provider v1 drops that field on the floor. simulateStreaming
-// uses the non-streaming /api/chat (a single JSON body), so we can intercept the
-// response here and fold `thinking` back into the content as a <think> block.
-// extractReasoningMiddleware (below) then splits it back out into a proper
-// reasoning part that the UI renders. Defensive: any failure returns the
-// original response unchanged.
-// Best-effort repair of a malformed gemma tool call that Ollama's own parser
-// rejected and left as raw text in `content`, e.g.:
-//   call:search_content{context:25,path:<|"|>file.md<|"|>,pattern="## "}
-//   call:search_content{pattern:[<|"|>a<|"|>,<|"|>b<|"|>],path:[<|"|>c<|"|>}  (missing ])
-// Normalizes the gemma quirks (quote token, `=` separators, bare keys) and
-// balances brackets, then JSON.parses the args. Returns {name, arguments} or null.
-function repairGemmaToolCall(content) {
-  if (typeof content !== 'string') return null
-  const m = content.match(/call:\s*([a-zA-Z_]\w*)\s*\{/)
-  if (!m) return null
-  const name = m[1]
-  const start = m.index + m[0].length - 1            // index of the "{"
-  const lastBrace = content.lastIndexOf('}')
-  let s = lastBrace > start ? content.slice(start, lastBrace + 1) : content.slice(start)
-  s = s.replace(/<\|"\|>/g, '"').replace(/[“”]/g, '"')       // gemma quote token + smart quotes
-       .replace(/=/g, ':')                                    // key=value → key:value
-       .replace(/([{,\[]\s*)([a-zA-Z_]\w*)\s*:/g, '$1"$2":')  // quote bare keys
-  const count = (str, ch) => str.split(ch).length - 1
-  const arrDeficit = count(s, '[') - count(s, ']')           // insert missing ] before final }
-  if (arrDeficit > 0) {
-    const lb = s.lastIndexOf('}')
-    s = lb !== -1 ? s.slice(0, lb) + ']'.repeat(arrDeficit) + s.slice(lb) : s + ']'.repeat(arrDeficit)
-  }
-  s += '}'.repeat(Math.max(0, count(s, '{') - count(s, '}')))  // balance braces
-  try {
-    const args = JSON.parse(s)
-    if (args && typeof args === 'object' && !Array.isArray(args)) return { name, arguments: args }
-  } catch { /* unrepairable */ }
-  return null
-}
-
-const ollamaFetch = async (url, init) => {
-  const res = await fetch(url, init)
-  try {
-    if (!String(url).includes('/api/chat')) return res
-    if (!(res.headers.get('content-type') || '').includes('application/json')) return res
-    const data = await res.clone().json()
-    const msg = data?.message
-    if (!msg) return res
-    let modified = false
-
-    // 1) Salvage a malformed tool call Ollama's gemma parser left as raw text:
-    //    rebuild it as a structured tool_calls entry so the AI SDK runs it and
-    //    the agent loop continues, instead of the turn dead-ending with no answer.
-    if ((!msg.tool_calls || !msg.tool_calls.length) &&
-        typeof msg.content === 'string' && /call:\s*[a-zA-Z_]\w*\s*\{/.test(msg.content)) {
-      const repaired = repairGemmaToolCall(msg.content)
-      if (repaired && TOOL_IMPLS[repaired.name]) {
-        msg.tool_calls = [{ function: { name: repaired.name, arguments: repaired.arguments } }]
-        const ci = msg.content.search(/call:\s*[a-zA-Z_]\w*\s*\{/)
-        msg.content = ci > 0 ? msg.content.slice(0, ci).trim() : ''  // drop the leaked call text
-        modified = true
-        console.log(`[api] repaired malformed ${repaired.name} tool call: ${JSON.stringify(repaired.arguments)}`)
-      }
-    }
-
-    // 2) Fold Ollama's separate `thinking` field into a <think> block for the UI.
-    if (msg.thinking) {
-      msg.content = `<think>${msg.thinking}</think>\n${msg.content || ''}`
-      modified = true
-    }
-
-    if (modified) {
-      const headers = new Headers(res.headers)
-      headers.delete('content-length')  // body length changed
-      return new Response(JSON.stringify(data), { status: res.status, statusText: res.statusText, headers })
-    }
-  } catch { /* fall through to the unmodified response */ }
-  return res
-}
-const ollama = createOllama({ baseURL: `${OLLAMA_BASE}/api`, fetch: ollamaFetch })
-// ollama-ai-provider v1.2.0 streaming doesn't parse tool_calls from Ollama's
-// response (only tries to infer them from text content). With thinking models
-// like qwen3 the tool calls come in a structured field that the stream parser
-// ignores. simulateStreaming uses the non-streaming API (which handles
-// tool_calls correctly) and wraps the result in a stream for the AI SDK.
-// numCtx comes from the agent package: Ollama otherwise defaults to a 4096-token
-// window, which truncates large tool results (and the question) out of context.
-// ollama-ai-provider v1.2.0 has no reasoning support, so a thinking model's
-// reasoning arrives inline as <think>…</think> inside the text. Wrap the model
-// with extractReasoningMiddleware to split that out into proper `reasoning`
-// parts (which the UI renders in a collapsible "thinking" panel) and keep the
-// answer text clean.
-// ollama-ai-provider v1 can't serialize a `reasoning` content part back into
-// Ollama format — convertToOllamaChatMessages throws "Unsupported part". That
-// breaks the multi-step tool loop AND every follow-up turn once reasoning exists
-// in the history. Reasoning is display-only (the model doesn't need to re-read
-// its own prior thinking), so strip reasoning parts from the OUTGOING prompt on
-// every provider call.
-const stripReasoningMiddleware = {
-  transformParams: async ({ params }) => ({
-    ...params,
-    prompt: (params.prompt || []).map((m) =>
-      Array.isArray(m.content)
-        ? { ...m, content: m.content.filter((p) => p.type !== 'reasoning') }
-        : m
-    ),
-  }),
-}
-
-const ollamaModel = (name) => wrapLanguageModel({
-  model: ollama(name, {
-    simulateStreaming: true,
-    numCtx: AGENT?.model?.context_length || undefined,
-  }),
-  // extractReasoningMiddleware: split <think> out of the OUTPUT into reasoning parts.
-  // stripReasoningMiddleware: remove reasoning parts from the INPUT prompt.
-  middleware: [extractReasoningMiddleware({ tagName: 'think' }), stripReasoningMiddleware],
-})
 
 // ── Agent Package (model + system prompt + tools + runtime) ───────────────────
 
 // The agent package is the SINGLE source of truth (prompt, tool contracts, model,
-// runtime) — also loaded by afchat_lab. There is intentionally NO built-in fallback:
-// a degraded default silently answers with the wrong tool contracts (e.g. the model
-// guesses parameter names), which is worse than a clear, visible failure.
+// runtime). There is intentionally NO built-in fallback: a degraded default
+// silently answers with the wrong tool contracts, which is worse than a clear,
+// visible failure.
 //
 // If the package can't load we do NOT exit and do NOT fall back: we keep AGENT null,
-// log loudly, and make every request that needs it return an explicit 503. The HTTP
-// server still starts so the window opens and the user SEES the error instead of a
-// silent process death or wrong answers.
+// log loudly, and make every request that needs it return an explicit 503.
 let agentLoadError = null
 const AGENT = (() => {
   const file = process.env.AGENT_PACKAGE || path.join(__dirname, '../packages/aristo-agent')
@@ -303,6 +46,31 @@ const AGENT = (() => {
   }
 })()
 
+// Single chat model pinned by the agent package (qwen3.8-27b via llama-server).
+const currentModel = AGENT?.model?.id || null
+// Flips true once llama-server has loaded the model and primed the system prefix,
+// so the UI shows a boot loader and blocks input until the first question is fast.
+let modelReady = false
+// Set to a human-readable reason when startup/warm-up fails so the UI surfaces it.
+let modelError = null
+
+function memoryHint() {
+  try {
+    const modelBytes = ggufTotalSize(process.env.ARISTO_MODEL_PATH)
+    const free = availableMemory()
+    if (modelBytes && free && modelBytes > free) {
+      return `The "${currentModel}" model needs ~${(modelBytes / 1e9).toFixed(1)} GB but only ~${(free / 1e9).toFixed(1)} GB RAM is free. Close other apps and try again.`
+    }
+  } catch { /* ignore — fall back to generic message */ }
+  return null
+}
+
+function thinkingKwargs() {
+  return AGENT?.runtime?.enable_thinking === false
+    ? { chat_template_kwargs: { enable_thinking: false } }
+    : {}
+}
+
 // Editable system prompt. Starts from the agent package, but the user can edit it
 // in Settings and reload it live (takes effect on the next message; the chat
 // history is NOT cleared). Edits persist to a writable override file so they
@@ -317,20 +85,22 @@ try {
   }
 } catch (e) { console.warn('[api] could not load system-prompt override:', e.message) }
 
-// Re-prime Ollama's prompt cache with the (new) system prefix in the background,
-// so the first message after an edit isn't slowed by a full re-prefill. Best-effort.
+// Re-prime llama-server's KV prompt cache with the (new) system prefix in the
+// background, so the first message after an edit isn't slowed by a full re-prefill.
 async function reprimeSystemPrompt() {
   if (!currentModel) return
   try {
-    const ollamaTools = buildOllamaTools()
-    await fetch(`${OLLAMA_BASE}/api/chat`, {
+    const tools = buildTools()
+    await fetch(`${LLAMA_BASE}/v1/chat/completions`, {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
         model: currentModel,
         messages: [{ role: 'system', content: currentSystemPrompt }, { role: 'user', content: 'hi' }],
-        tools: ollamaTools.length ? ollamaTools : undefined,
-        stream: false, keep_alive: -1,
-        options: { num_ctx: AGENT?.model?.context_length || undefined },
+        tools: tools.length ? tools : undefined,
+        stream: false,
+        max_tokens: 1,
+        temperature: 0,
+        ...thinkingKwargs(),
       }),
     })
     console.log('[api] re-primed prompt cache for the edited system prompt')
@@ -524,14 +294,12 @@ function rankBlocks(blocks, terms, k1 = 1.2, b = 0.25) {
 // Lexical substring search can't bridge a cross-language wording gap: the answer
 // may be written in Latin ("...ACCUMULATOR...2800 PSI") while the question asks in
 // Hebrew ("מצבר"), so grep returns the wrong-but-matching block and the fact is
-// never seen. A local embedding model (bge-m3 via the bundled Ollama — open,
+// never seen. A local embedding model (bge-m3 via the bundled llama-server — open,
 // on-device) maps meaning to vectors so the answer block ranks near the QUESTION
 // regardless of language, with NO hand-built vocabulary. Complements grep: grep
 // stays primary (exact for numbers/codes), embeddings rescue term-mismatch cases
-// as a labelled supplement. MUST mirror afchat_lab's semantic code (SAME AGENT).
-// The model id + knobs come from the agent package's `embed_model` block (single
-// source of truth shared with the lab) — not hardcoded here. NOTE: requires the
-// bundled Ollama to have this model staged; the bundle build verifies it.
+// as a labelled supplement.
+// The model id + knobs come from the agent package's `embed_model` block.
 const EMBED_CFG = AGENT?.embed_model || {}
 const EMBED_MODEL = EMBED_CFG.id || 'bge-m3'
 const EMBED_MAX_CHARS = EMBED_CFG.max_input_chars || 1600  // cap per input: bge-m3 token limit; a huge table 400s
@@ -542,18 +310,19 @@ const SEM_MIN_COS = 0.45
 // full question (short patterns embed too noisily to rank reliably).
 let currentQuestion = ''
 const qvCache = new Map()           // question -> embedding
-const modelCapsCache = new Map()    // model name -> capabilities[] (from /api/show)
 
 async function embed(texts) {
   const capped = texts.map(t => ((t.length > EMBED_MAX_CHARS ? t.slice(0, EMBED_MAX_CHARS) : t) || ' '))
   const out = []
   for (let k = 0; k < capped.length; k += 32) {
-    const r = await fetch(`${OLLAMA_BASE}/api/embed`, {
+    const r = await fetch(`${LLAMA_EMBED_BASE}/v1/embeddings`, {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ model: EMBED_MODEL, input: capped.slice(k, k + 32) }),
     })
-    if (!r.ok) throw new Error(`/api/embed ${r.status}`)
-    out.push(...(await r.json()).embeddings)
+    if (!r.ok) throw new Error(`/v1/embeddings ${r.status}`)
+    const payload = await r.json()
+    const items = (payload.data || []).slice().sort((a, b) => (a.index ?? 0) - (b.index ?? 0))
+    out.push(...items.map(x => x.embedding))
   }
   return out
 }
@@ -945,15 +714,6 @@ function capToolResult(result) {
   return result
 }
 
-const tools = AGENT ? Object.fromEntries(
-  AGENT.tools
-    .filter(t => TOOL_IMPLS[t.name])
-    .map(t => [t.name, {
-      description: t.description || '',
-      parameters: jsonSchema(t.parameters || { type: 'object', properties: {} }),
-      execute: async (...a) => capToolResult(await TOOL_IMPLS[t.name](...a)),
-    }])
-) : {}
 const missing = AGENT ? AGENT.toolAllowlist.filter(n => !TOOL_IMPLS[n]) : []
 if (missing.length) console.warn(`[api] agent package tools with no implementation: ${missing.join(', ')}`)
 
@@ -998,77 +758,90 @@ async function autoSearch(userMessage) {
 
 // ── HTTP Server ───────────────────────────────────────────────────────────────
 
-// Speed check: measure Aristo's throughput (generation + prefill tok/s) through
-// Ollama with the app's EXACT config (agent-package model + context + system
-// prompt + warm-up). Same logic as scripts/bench_aristo_tps.py, in-process so the
-// Settings panel can run it. Reads Ollama's native token counters (exact).
-// Runs the throughput benchmark, reporting progress live through `send` so the
-// UI can drive a speedometer as it goes (instead of waiting ~15-20s for one
-// blob). Events: { type:'step', label } on each phase change, { type:'tps',
-// phase, value } for each live reading (windowed during generation, one per run
-// for prefill), and a final { type:'done', ... }. `signal` lets the client abort
-// mid-run — it's threaded into every Ollama fetch so the in-flight call is cut.
+// Speed check: measure Aristo's throughput (generation tok/s) through
+// llama-server with the app's EXACT config (agent-package model + system prompt
+// + warm-up). Reads llama-server's native timings (exact) with wall-clock fallback.
 async function runSpeedTest(send, signal) {
-  const base = OLLAMA_BASE
+  const base = LLAMA_BASE
   const model = currentModel
-  const numCtx = AGENT?.model?.context_length || 8192
+  const numCtx = AGENT?.model?.context_length || 32768
   const sys = currentSystemPrompt
   const temp = AGENT?.runtime?.temperature ?? 0
-  const tps = (cnt, durNs) => (durNs ? +(cnt / (durNs / 1e9)).toFixed(1) : 0)
+  const tps = (cnt, durMs) => (durMs ? +(cnt / (durMs / 1000)).toFixed(1) : 0)
 
-  // Streaming Ollama chat. `onToken` fires once per generated token so the caller
-  // can compute a windowed, live tok/s for the gauge. Returns the final summary
-  // chunk (eval_count / eval_duration / prompt_eval_*).
-  const chat = async (messages, numPredict, ctx, onToken) => {
-    const r = await fetch(`${base}/api/chat`, {
+  // Streaming llama-server OpenAI chat. `onToken` fires per streamed chunk so
+  // the caller can compute a windowed, live tok/s for the gauge.
+  const chat = async (messages, maxTokens, onToken) => {
+    const t0 = Date.now()
+    const r = await fetch(`${base}/v1/chat/completions`, {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ model, stream: true, messages, options: { temperature: temp, num_ctx: ctx, num_predict: numPredict } }),
+      body: JSON.stringify({
+        model,
+        stream: true,
+        stream_options: { include_usage: true },
+        messages,
+        temperature: temp,
+        max_tokens: maxTokens,
+        ...thinkingKwargs(),
+      }),
       signal,
     })
-    if (!r.ok) throw new Error(`Ollama /api/chat returned ${r.status}`)
+    if (!r.ok) throw new Error(`llama-server /v1/chat/completions returned ${r.status}`)
     const dec = new TextDecoder()
-    let buf = '', final = null
+    let buf = '', timings = null, usage = null, tokenChunks = 0, firstTokAt = null
+    const handleLine = (raw) => {
+      const line = raw.trim()
+      if (!line.startsWith('data:')) return
+      const payload = line.slice(5).trim()
+      if (!payload || payload === '[DONE]') return
+      let d; try { d = JSON.parse(payload) } catch { return }
+      const delta = d.choices?.[0]?.delta || {}
+      if (delta.content || delta.reasoning_content || delta.reasoning) {
+        if (!firstTokAt) firstTokAt = Date.now()
+        tokenChunks++
+        if (onToken) onToken()
+      }
+      if (d.timings) timings = d.timings
+      if (d.usage) usage = d.usage
+    }
     for await (const chunk of r.body) {
       buf += dec.decode(chunk, { stream: true })
       let nl
       while ((nl = buf.indexOf('\n')) >= 0) {
-        const line = buf.slice(0, nl).trim(); buf = buf.slice(nl + 1)
-        if (!line) continue
-        const d = JSON.parse(line)
-        // Count tokens from BOTH content and `thinking` — gemma & other thinking
-        // models stream their reasoning into message.thinking, so a content-only
-        // counter would read 0 tok/s for the whole (thinking-heavy) generation.
-        if ((d.message?.content || d.message?.thinking) && onToken) onToken()
-        if (d.done) final = d
+        const line = buf.slice(0, nl); buf = buf.slice(nl + 1)
+        handleLine(line)
       }
     }
-    return final || {}
+    handleLine(buf + dec.decode())
+    const predN = timings?.predicted_n || usage?.completion_tokens || tokenChunks
+    const predMs = timings?.predicted_ms || Math.max(1, Date.now() - (firstTokAt || t0))
+    return { predN, predMs }
   }
 
-  // warm-up (load weights + cache the system prefix), discarded
+  // warm-up (cache the system prefix), discarded
   send({ type: 'step', label: 'Warming up…' })
-  await chat([{ role: 'system', content: sys }, { role: 'user', content: 'hi' }], 8, numCtx)
+  await chat([{ role: 'system', content: sys }, { role: 'user', content: 'hi' }], 8)
 
   // generation throughput (prefix cached → isolates output speed). Emit a windowed
   // reading every ~300ms so the needle tracks the live generation rate.
   const GEN = 'Explain in detail, step by step and across several paragraphs, how a helicopter main rotor produces lift, and how collective pitch, cyclic pitch, and the tail rotor each control the aircraft. Be thorough.'
-  let gTok = 0, gNs = 0; const gPer = []
+  let gTok = 0, gMs = 0; const gPer = []
   for (let i = 0; i < 3; i++) {
     send({ type: 'step', label: `Generation ${i + 1}/3` })
     let wTok = 0, wStart = Date.now()
-    const d = await chat([{ role: 'system', content: sys }, { role: 'user', content: GEN }], 160, numCtx, () => {
+    const d = await chat([{ role: 'system', content: sys }, { role: 'user', content: GEN }], 160, () => {
       wTok++
       const dt = Date.now() - wStart
       if (dt >= 300) { send({ type: 'tps', phase: 'gen', value: +(wTok / (dt / 1000)).toFixed(1) }); wTok = 0; wStart = Date.now() }
     })
-    gTok += d.eval_count || 0; gNs += d.eval_duration || 0
-    gPer.push(tps(d.eval_count || 0, d.eval_duration || 0))
+    gTok += d.predN; gMs += d.predMs
+    gPer.push(tps(d.predN, d.predMs))
   }
 
   const cpus = os.cpus() || []
   send({
     type: 'done',
-    genTps: tps(gTok, gNs), genPerRun: gPer,
+    genTps: tps(gTok, gMs), genPerRun: gPer,
     model, numCtx,
     machine: {
       cpu: cpus[0]?.model || os.arch(), cores: cpus.length || 0,
@@ -1077,19 +850,13 @@ async function runSpeedTest(send, signal) {
   })
 }
 
-// ── Real-streaming chat ─────────────────────────────────────────────────────
-// We talk to Ollama's STREAMING /api/chat directly (rather than the AI SDK's
-// simulateStreaming, which runs non-streaming and only replays the finished
-// answer). This makes the first thinking/answer token appear right after prefill
-// instead of after the whole answer is generated — the dominant TTFT cost.
-// The output is written in the AI SDK data-stream protocol so the existing
-// useChat frontend keeps working unchanged. We re-implement the tool-call loop
-// here because ollama-ai-provider v1.2.0's streaming path can't parse gemma's
-// thinking field or its (often text-shaped) tool calls.
+// ── Real-streaming chat (llama-server OpenAI SSE) ────────────────────────────
+// Talks to llama-server's streaming POST /v1/chat/completions directly and writes
+// AI SDK data-stream parts so the existing useChat frontend works unchanged.
 
-// Tools in Ollama's format. Shared with warm-up so the prefilled system+tools
-// prefix is byte-identical and Ollama serves the first real turn from its cache.
-function buildOllamaTools() {
+// Tools in OpenAI format. Shared with warm-up so the prefilled system+tools
+// prefix is byte-identical and llama-server serves the first real turn from cache.
+function buildTools() {
   const names = (AGENT?.toolAllowlist?.length ? AGENT.toolAllowlist : (AGENT?.tools || []).map(t => t.name))
   return names
     .map(n => (AGENT?.tools || []).find(t => t.name === n))
@@ -1097,88 +864,59 @@ function buildOllamaTools() {
     .map(t => ({ type: 'function', function: { name: t.name, description: t.description || '', parameters: t.parameters || { type: 'object', properties: {} } } }))
 }
 
-const TEXT_CALL_RE = /call:\s*[a-zA-Z_]\w*\s*\{/  // gemma sometimes emits a tool call as raw text
-
-// Transient connection failures we can safely retry. The most common is an idle
-// keep-alive socket that Ollama closed and undici's pool then reused → ECONNRESET
-// on the first request after a pause (e.g. right after warm-up).
-// ECONNREFUSED: node:http reports "connect ECONNREFUSED ..." (fetch wrapped it in
-// "fetch failed"), e.g. Ollama restarting — retried as before the http switch.
+// Transient connection failures we can safely retry before any bytes are emitted.
 const TRANSIENT_NET_RE = /ECONNRESET|ECONNREFUSED|fetch failed|socket hang up|other side closed|EPIPE/i
 const isTransientNetErr = (e) =>
   TRANSIENT_NET_RE.test(`${e?.message || ''} ${e?.cause?.message || e?.cause || ''}`)
 
-// Transport for the streaming /api/chat call. NOT the global fetch: Node's fetch
-// (undici) has hidden 300s headersTimeout/bodyTimeout. Ollama sends its response
-// headers only after model load + the whole prompt prefill + the first token, so a
-// long CPU prefill tripped headersTimeout as a generic "fetch failed" — which the
-// transient-retry above then silently retried (re-paying the prefill) up to 3x
-// before any error reached the UI. Plain http has no hidden timeouts; instead we
-// apply ONE explicit, configurable idle timeout (no bytes from Ollama for that
-// long, before or between chunks) that fails loudly and is never retried.
-// agent:false = a fresh localhost socket per turn, so no stale keep-alive reuse.
-const OLLAMA_IDLE_TIMEOUT_MS = parseInt(process.env.ARISTO_OLLAMA_IDLE_TIMEOUT_MS, 10) || 20 * 60 * 1000
-class OllamaStreamError extends Error {}
+// Plain http transport (not undici fetch, which has hidden 300s headers/body
+// timeouts that break long prefills). Applies one explicit, configurable idle
+// timeout that fails loudly and is never retried.
+const LLAMA_IDLE_TIMEOUT_MS = parseInt(process.env.ARISTO_LLAMA_IDLE_TIMEOUT_MS, 10) || 20 * 60 * 1000
+class LlamaStreamError extends Error {}
 const STREAM_CUT_MSG = 'החיבור למודל נקטע באמצע התשובה.'
-// Resolves { res, failure } once headers arrive; failure.err is set if the idle
-// timeout later kills the body (the body iterator then throws a generic 'aborted').
-function postOllamaStream(pathname, payload, signal) {
+
+function postLlamaStream(pathname, payload, signal) {
   const failure = { err: null }
   return new Promise((resolve, reject) => {
-    const req = http.request(`${OLLAMA_BASE}${pathname}`, {
+    const req = http.request(`${LLAMA_BASE}${pathname}`, {
       method: 'POST', headers: { 'Content-Type': 'application/json' }, agent: false, signal,
     }, (res) => resolve({ res, failure }))
     req.on('error', (e) => reject(failure.err || e))
-    req.setTimeout(OLLAMA_IDLE_TIMEOUT_MS, () => {
-      failure.err = new OllamaStreamError(
-        `המודל לא שלח נתונים במשך ${Math.round(OLLAMA_IDLE_TIMEOUT_MS / 1000)} שניות — הבקשה בוטלה. ` +
-        `(Ollama idle timeout: no bytes for ${OLLAMA_IDLE_TIMEOUT_MS} ms; set ARISTO_OLLAMA_IDLE_TIMEOUT_MS to change)`)
+    req.setTimeout(LLAMA_IDLE_TIMEOUT_MS, () => {
+      failure.err = new LlamaStreamError(
+        `המודל לא שלח נתונים במשך ${Math.round(LLAMA_IDLE_TIMEOUT_MS / 1000)} שניות — הבקשה בוטלה. ` +
+        `(llama-server idle timeout: no bytes for ${LLAMA_IDLE_TIMEOUT_MS} ms; set ARISTO_LLAMA_IDLE_TIMEOUT_MS to change)`)
       req.destroy(failure.err)
     })
     req.end(JSON.stringify(payload))
   })
 }
 
-// Stream a single assistant turn from Ollama, forwarding thinking → `reasoning`
-// and answer text → `text` parts live. Detects tool calls (structured, or
-// gemma's text-shaped form) and returns them for the caller to execute. Retries
-// once on a transient connection reset, but only while nothing has been emitted
-// yet (so a mid-stream drop can't duplicate output).
-async function streamOneOllamaTurn({ messages, ollamaTools, temp, numCtx, send, signal, modelOverride, knownTools }) {
-  // Retry depth from the shared recovery policy (SAME AGENT as the lab). Streaming
-  // can only safely retry BEFORE anything is emitted (see the !emitted guard below),
-  // so a mid-stream drop still surfaces — that constraint is inherent to streaming.
+// Stream a single assistant turn from llama-server (/v1/chat/completions SSE),
+// forwarding reasoning_content → `reasoning` and content → `text` parts live,
+// accumulating streamed OpenAI tool_calls, and retrying on transient connection
+// resets only before anything has been emitted.
+async function streamOneLlamaTurn({ messages, tools, temp, send, signal, modelOverride, knownTools }) {
   const transientRetries = AGENT?.runtime?.recovery?.transient_retries || 1
   for (let attempt = 0; ; attempt++) {
     const dec = new TextDecoder()
-    let buf = '', content = '', sentLen = 0, frozen = false, emitted = false
-    let gotDone = false, doneReason = null, thinkingChars = 0
-    const toolCalls = []
+    let buf = '', content = '', emitted = false
+    let gotDone = false, gotFinish = false, doneReason = null, thinkingChars = 0
+    const tcMap = new Map()
     let promptTokens = 0, completionTokens = 0
-
-    // Stream answer text with a small holdback so a partial `call:` marker is never
-    // shown; freeze output entirely once a text tool call is recognized.
-    const flushContent = (final = false) => {
-      if (frozen) return
-      if (TEXT_CALL_RE.test(content)) { frozen = true; return }
-      const HOLD = 16
-      const upto = final ? content.length : Math.max(sentLen, content.length - HOLD)
-      if (upto > sentLen) { send('text', content.slice(sentLen, upto)); sentLen = upto; emitted = true }
-    }
 
     let failure = { err: null }, bodyStarted = false
     try {
-      const sent = await postOllamaStream('/api/chat', {
-        model: modelOverride || currentModel, messages,
-        tools: ollamaTools.length ? ollamaTools : undefined,
-        // Some families stall in the thinking channel mid-loop (lab-proven);
-        // the field is only sent for them — other models may reject it.
-        think: needsThinkOff(modelOverride || currentModel) ? false : undefined,
-        stream: true, keep_alive: -1,
-        // num_predict comes from the shared agent package (same knob the lab
-        // runs with — the lab must behave exactly like Aristo): bounds a
-        // runaway generation instead of letting it run until abort/timeout.
-        options: { temperature: temp, num_ctx: numCtx, num_predict: AGENT?.runtime?.num_predict || undefined, num_thread: NUM_THREAD },
+      const sent = await postLlamaStream('/v1/chat/completions', {
+        model: modelOverride || currentModel,
+        messages,
+        tools: tools?.length ? tools : undefined,
+        stream: true,
+        stream_options: { include_usage: true },
+        temperature: temp,
+        max_tokens: AGENT?.runtime?.num_predict || undefined,
+        ...thinkingKwargs(),
       }, signal)
       const r = sent.res
       failure = sent.failure
@@ -1186,32 +924,61 @@ async function streamOneOllamaTurn({ messages, ollamaTools, temp, numCtx, send, 
       if (r.statusCode < 200 || r.statusCode >= 300) {
         let detail = ''
         try { for await (const c of r) detail += c } catch { /* ignore */ }
-        throw new Error(`Ollama /api/chat returned ${r.statusCode}. ${detail.slice(0, 300)}`)
+        throw new Error(`llama-server /v1/chat/completions returned ${r.statusCode}. ${detail.slice(0, 300)}`)
       }
 
       const handleLine = (raw) => {
         const line = raw.trim()
-        if (!line) return
-        let d; try { d = JSON.parse(line) } catch { return }
-        // Ollama reports a failure AFTER the 200 headers (runner crash, OOM, ...) as
-        // an {"error": "..."} line. Previously ignored → the answer just stopped.
-        if (d.error) throw new OllamaStreamError(`Ollama error mid-stream: ${d.error}`)
-        const msg = d.message || {}
-        if (msg.thinking) { send('reasoning', msg.thinking); emitted = true; thinkingChars += msg.thinking.length }
-        if (Array.isArray(msg.tool_calls)) {
-          for (const tc of msg.tool_calls) {
-            const fn = tc.function || {}
-            let args = fn.arguments
-            if (typeof args === 'string') { try { args = JSON.parse(args) } catch { args = {} } }
-            toolCalls.push({ id: `call_${toolCalls.length}_${fn.name}`, name: fn.name, args: args || {} })
+        if (!line || line.startsWith(':')) return
+        if (!line.startsWith('data:')) return
+        const payload = line.slice(5).trim()
+        if (!payload) return
+        if (payload === '[DONE]') { gotDone = true; return }
+        let d; try { d = JSON.parse(payload) } catch { return }
+        if (d.error) {
+          const msg = typeof d.error === 'string' ? d.error : (d.error.message || JSON.stringify(d.error))
+          throw new LlamaStreamError(`llama-server error mid-stream: ${msg}`)
+        }
+        const choice = d.choices?.[0]
+        const delta = choice?.delta || {}
+        const reasoning = delta.reasoning_content || delta.reasoning
+        if (reasoning) {
+          send('reasoning', reasoning)
+          emitted = true
+          thinkingChars += reasoning.length
+        }
+        if (Array.isArray(delta.tool_calls)) {
+          for (const tc of delta.tool_calls) {
+            const idx = tc.index ?? 0
+            let cur = tcMap.get(idx)
+            if (!cur) { cur = { id: '', name: '', argsStr: '' }; tcMap.set(idx, cur) }
+            if (tc.id) cur.id = tc.id
+            if (tc.function?.name) cur.name += tc.function.name
+            if (typeof tc.function?.arguments === 'string') cur.argsStr += tc.function.arguments
+            else if (tc.function?.arguments && typeof tc.function.arguments === 'object') {
+              cur.argsStr = JSON.stringify(tc.function.arguments)
+            }
           }
         }
-        if (msg.content) { content += msg.content; flushContent() }
-        if (d.done) {
-          gotDone = true; doneReason = d.done_reason || 'stop'
-          promptTokens = d.prompt_eval_count || 0; completionTokens = d.eval_count || 0
+        if (delta.content) {
+          content += delta.content
+          send('text', delta.content)
+          emitted = true
+        }
+        if (choice?.finish_reason) {
+          gotFinish = true
+          doneReason = choice.finish_reason
+        }
+        if (d.usage) {
+          promptTokens = d.usage.prompt_tokens || promptTokens
+          completionTokens = d.usage.completion_tokens || completionTokens
+        }
+        if (d.timings) {
+          if (!promptTokens && d.timings.prompt_n) promptTokens = d.timings.prompt_n
+          if (!completionTokens && d.timings.predicted_n) completionTokens = d.timings.predicted_n
         }
       }
+
       for await (const chunk of r) {
         buf += dec.decode(chunk, { stream: true })
         let nl
@@ -1221,56 +988,34 @@ async function streamOneOllamaTurn({ messages, ollamaTools, temp, numCtx, send, 
         }
       }
       buf += dec.decode()
-      handleLine(buf)  // a final line without a trailing newline
-      // The HTTP body ended but Ollama never sent its done:true line: the runner
-      // died / the connection was cut mid-generation. Previously the partial text
-      // was silently accepted as the final answer.
-      if (!gotDone) {
-        flushContent(true)  // show the held-back tail before the error
-        throw new OllamaStreamError(STREAM_CUT_MSG + ' (Ollama stream ended without a done line — the model runner may have crashed, e.g. low RAM; see the ollama log)')
+      handleLine(buf)
+      if (!gotDone && !gotFinish) {
+        throw new LlamaStreamError(STREAM_CUT_MSG + ' (llama-server stream ended without a done marker — the server may have crashed, e.g. low RAM/VRAM; see the llama log)')
       }
     } catch (e) {
-      if (failure.err) e = failure.err  // idle timeout surfaced as a generic 'aborted'
-      // The socket dropped mid-body (Ollama killed / connection reset) — not a
-      // user abort and not our idle timeout. Node reports just "aborted" or
-      // ECONNRESET; say what happened and keep the partial answer visible. Not
-      // retried: the prefill was already paid and the model may have crashed.
-      else if (bodyStarted && !signal.aborted && !(e instanceof OllamaStreamError) &&
+      if (failure.err) e = failure.err
+      else if (bodyStarted && !signal.aborted && !(e instanceof LlamaStreamError) &&
                (e?.code === 'ECONNRESET' || /aborted|ECONNRESET/i.test(e?.message || ''))) {
-        flushContent(true)
-        e = new OllamaStreamError(`${STREAM_CUT_MSG} (Ollama connection dropped mid-stream: ${e.message || e.code})`)
+        e = new LlamaStreamError(`${STREAM_CUT_MSG} (llama-server connection dropped mid-stream: ${e.message || e.code})`)
       }
-      // Retry a fresh connection once if Ollama dropped the socket before we
-      // streamed anything; otherwise surface the failure.
-      if (!(e instanceof OllamaStreamError) && attempt < transientRetries - 1 && !emitted && !signal.aborted && isTransientNetErr(e)) {
-        console.log(`[api] chat: transient Ollama connection drop, retrying (attempt ${attempt + 1}/${transientRetries})`)
+      if (!(e instanceof LlamaStreamError) && attempt < transientRetries - 1 && !emitted && !signal.aborted && isTransientNetErr(e)) {
+        console.log(`[api] chat: transient llama-server connection drop, retrying (attempt ${attempt + 1}/${transientRetries})`)
         await new Promise((r) => setTimeout(r, 150 * (attempt + 1)))
         continue
       }
       throw e
     }
 
-    // gemma fallback: a tool call left as raw text rather than a structured field.
-    if (!toolCalls.length && TEXT_CALL_RE.test(content)) {
-      const repaired = repairGemmaToolCall(content)
-      const isKnown = (n) => (knownTools ? knownTools.includes(n) : !!TOOL_IMPLS[n])
-      if (repaired && isKnown(repaired.name)) {
-        toolCalls.push({ id: `call_0_${repaired.name}`, name: repaired.name, args: repaired.arguments })
-      }
+    const isKnown = (n) => (knownTools ? knownTools.includes(n) : !!TOOL_IMPLS[n])
+    const toolCalls = []
+    for (const [idx, tc] of [...tcMap.entries()].sort((a, b) => a[0] - b[0])) {
+      if (!tc.name || !isKnown(tc.name)) continue
+      let args = {}
+      if (tc.argsStr) { try { args = JSON.parse(tc.argsStr) } catch { args = {} } }
+      toolCalls.push({ id: tc.id || `call_${idx}_${tc.name}`, name: tc.name, args: args || {} })
     }
-    // A text-shaped tool call we could NOT execute (unparseable / unknown tool):
-    // output was frozen at the `call:` marker, so the client never saw that text.
-    // Returning it as `content` made the loop accept an answer the user never got
-    // (bubble just stops). Drop the call span; if nothing real remains the turn is
-    // empty and the normal empty-turn recovery applies.
-    if (!toolCalls.length && frozen) {
-      const m = content.match(TEXT_CALL_RE)
-      content = (m ? content.slice(0, m.index) : content).replace(/<\|?tool_call\|?>\s*$/, '')
-      frozen = false
-    }
-    if (!toolCalls.length) flushContent(true)  // final answer: flush the held tail
 
-    return { content, toolCalls, promptTokens, completionTokens, doneReason, thinkingChars }
+    return { content, toolCalls, promptTokens, completionTokens, doneReason: doneReason || 'stop', thinkingChars }
   }
 }
 
@@ -1282,24 +1027,6 @@ function isRefusal(text, markers) {
   return markers.some(m => low.includes(m))
 }
 
-// Stock gemma4 registry models (gemma4:e2b, gemma4:e2b-it-qat, ...) need two
-// agentic-loop adaptations, both root-caused in the lab (2026-08-18):
-//  1. The system prompt's "## Your tools (read-only)" prose section — tools they
-//     already receive as API schemas — deterministically SUPPRESSES their
-//     structured tool calls on post-tool-result turns. Strip that one section.
-//  2. With thinking on they stall (think, then end the turn empty) — think=false.
-// The custom production e4b was built WITH these conventions and needs neither.
-// NOTE: measured agentic quality for e2b-it-qat is ~40% (it won't iterate
-// searches) vs 91% for the custom e4b — stock gemma4 shines in RAG mode instead.
-const isStockGemma4 = (m) => /^gemma4:/.test(m || '')
-// Families that must run the agentic loop with think:false (package-driven —
-// they stall in the thinking channel mid-loop; the custom e4b is exempt).
-const needsThinkOff = (m) => (AGENT?.think_off_prefixes || ['gemma4:']).some(p => (m || '').startsWith(p))
-function agenticPromptFor(model, prompt) {
-  if (!isStockGemma4(model)) return prompt
-  return prompt.replace(/\n## Your tools[\s\S]*?(?=\n## )/, '')
-}
-
 // Drive the full multi-step agent loop, writing AI SDK data-stream parts.
 async function streamChatResponse({ writer, systemPrompt, uiMessages, signal, annotations }) {
   const send = (type, value) => writer.write(formatDataStreamPart(type, value))
@@ -1308,13 +1035,12 @@ async function streamChatResponse({ writer, systemPrompt, uiMessages, signal, an
   const rid = Math.random().toString(36).slice(2, 10)
   if (annotations) send('message_annotations', annotations)
   const temp = AGENT?.runtime?.temperature ?? 0
-  const numCtx = AGENT?.model?.context_length || 8192
   const maxSteps = AGENT?.runtime?.max_steps || 10
-  const ollamaTools = buildOllamaTools()
+  const tools = buildTools()
 
   // History → plain user/assistant text. Reasoning is display-only and prior tool
   // mechanics aren't needed to continue; the current turn's tool calls/results are
-  // built below in Ollama's native shape.
+  // built below in OpenAI's native shape.
   const uiText = (m) => {
     if (Array.isArray(m.parts)) {
       const t = m.parts.filter(p => p.type === 'text').map(p => p.text).join('')
@@ -1322,7 +1048,7 @@ async function streamChatResponse({ writer, systemPrompt, uiMessages, signal, an
     }
     return typeof m.content === 'string' ? m.content : ''
   }
-  const messages = [{ role: 'system', content: agenticPromptFor(currentModel, systemPrompt) }]
+  const messages = [{ role: 'system', content: systemPrompt }]
   for (const m of uiMessages || []) {
     if (m.role !== 'user' && m.role !== 'assistant') continue
     const text = uiText(m)
@@ -1332,9 +1058,7 @@ async function streamChatResponse({ writer, systemPrompt, uiMessages, signal, an
   // turn (the model only passes short patterns; the question ranks embeddings well).
   currentQuestion = [...messages].reverse().find(m => m.role === 'user')?.content || ''
 
-  // Loop error-recovery policy — the SAME source of truth the lab reads, so the two
-  // loops recover identically. Historically the app had NONE of this and silently
-  // ended on empty/dropped turns; that was the "answer stops mid-thinking" bug.
+  // Loop error-recovery policy — read from the shared agent package.
   const rec = AGENT?.runtime?.recovery || {}
   const recEmpty = rec.empty_turn_nudge || 'Your last reply was empty. Based only on the documents you have read, give your final answer now.'
   const recFinal = rec.max_steps_final || 'Based only on the documents you have read, give your final answer now.'
@@ -1344,18 +1068,23 @@ async function streamChatResponse({ writer, systemPrompt, uiMessages, signal, an
 
   let promptTokens = 0, completionTokens = 0
   let emptyRetry = false, pointerRetry = false, unfollowedPointer = false, answered = false
-  let finalTurn = null  // the turn whose content is the answer the user got
+  let finalTurn = null
   for (let step = 0; step < maxSteps; step++) {
     send('start_step', { messageId: `aristo-${rid}-step-${step}` })
-    const turn = await streamOneOllamaTurn({ messages, ollamaTools, temp, numCtx, send, signal })
+    const turn = await streamOneLlamaTurn({ messages, tools, temp, send, signal })
     promptTokens += turn.promptTokens
     completionTokens += turn.completionTokens
     const stepUsage = { promptTokens: turn.promptTokens, completionTokens: turn.completionTokens }
 
     if (turn.toolCalls.length) {
       messages.push({
-        role: 'assistant', content: turn.content || '',
-        tool_calls: turn.toolCalls.map(tc => ({ function: { name: tc.name, arguments: tc.args } })),
+        role: 'assistant',
+        content: turn.content || null,
+        tool_calls: turn.toolCalls.map(tc => ({
+          id: tc.id,
+          type: 'function',
+          function: { name: tc.name, arguments: JSON.stringify(tc.args || {}) },
+        })),
       })
       for (const tc of turn.toolCalls) {
         send('tool_call', { toolCallId: tc.id, toolName: tc.name, args: tc.args })
@@ -1364,9 +1093,7 @@ async function streamChatResponse({ writer, systemPrompt, uiMessages, signal, an
         catch (e) { result = { error: e.message } }
         send('tool_result', { toolCallId: tc.id, result })
         const resText = typeof result === 'string' ? result : JSON.stringify(result)
-        messages.push({ role: 'tool', content: resText })
-        // A cut search result that named a better file — the model must not conclude
-        // "not found" without following the pointer (see the refusal nudge below).
+        messages.push({ role: 'tool', tool_call_id: tc.id, content: resText })
         unfollowedPointer = recPointerMarks.some(m => resText.includes(m))
       }
       send('finish_step', { finishReason: 'tool-calls', usage: stepUsage, isContinued: false })
@@ -1376,17 +1103,12 @@ async function streamChatResponse({ writer, systemPrompt, uiMessages, signal, an
     // No tool calls: recover a glitchy turn once, else accept the answer.
     const content = (turn.content || '').trim()
     if (!content && !emptyRetry) {
-      // Empty turn (a thinking-only turn, a stripped template leak, or a dropped/
-      // num_predict-truncated generation) is NOT an answer — nudge once instead of
-      // ending the message blank. This is the fix for the mid-thinking cutoff.
       emptyRetry = true
       messages.push({ role: 'user', content: recEmpty })
       send('finish_step', { finishReason: 'stop', usage: stepUsage, isContinued: true })
       continue
     }
     if (content && isRefusal(content, recRefusalMarks) && unfollowedPointer && !pointerRetry) {
-      // "Not found" while the last search said more matches exist in a named file —
-      // push it to look there once before accepting the refusal.
       pointerRetry = true
       messages.push({ role: 'user', content: recPointer })
       send('finish_step', { finishReason: 'stop', usage: stepUsage, isContinued: true })
@@ -1399,24 +1121,17 @@ async function streamChatResponse({ writer, systemPrompt, uiMessages, signal, an
     break
   }
 
-  // Out of steps (or every turn recovered without a final answer): force one final
-  // answer with tools DISABLED, so the message never ends on a dangling tool call
-  // or blank — mirroring the lab's out-of-steps behaviour.
+  // Out of steps: force one final answer with tools DISABLED.
   if (!answered) {
     messages.push({ role: 'user', content: recFinal })
     send('start_step', { messageId: `aristo-${rid}-step-final` })
-    const turn = await streamOneOllamaTurn({ messages, ollamaTools: [], temp, numCtx, send, signal })
+    const turn = await streamOneLlamaTurn({ messages, tools: [], temp, send, signal })
     promptTokens += turn.promptTokens
     completionTokens += turn.completionTokens
     send('finish_step', { finishReason: turn.doneReason === 'length' ? 'length' : 'stop', usage: { promptTokens: turn.promptTokens, completionTokens: turn.completionTokens }, isContinued: false })
     finalTurn = turn
   }
 
-  // Never end the message silently. The recovery policy (shared with the lab) may
-  // still ACCEPT an empty turn (e.g. thinking-only twice) or a length-capped one;
-  // the stream used to then close with a normal finish and the bubble just showed
-  // the thinking (or half a sentence) and stopped. Tell the user instead — an
-  // `error` part makes useChat show the error box under the partial answer.
   const problem = visibleOutcomeProblem(finalTurn)
   if (problem) {
     console.error(`[api] chat: ${problem.log}`)
@@ -1466,26 +1181,21 @@ const server = http.createServer(async (req, res) => {
     return
   }
 
-  // Warm-up status — the UI polls this and blocks input with a loader until the
-  // model is loaded, so the first question is never slowed by a cold model load.
+  // Warm-up status — the UI polls this and blocks input with a loader until
+  // llama-server finishes loading qwen3.8-27b and priming the prompt prefix.
   if (req.method === 'GET' && req.url === '/ready') {
     res.writeHead(200, { 'Content-Type': 'application/json' })
-    res.end(JSON.stringify({ ready: modelReady, model: currentModel, pick: modelPick, error: modelError }))
+    res.end(JSON.stringify({ ready: modelReady, model: currentModel, error: modelError }))
     return
   }
 
-  // Lightweight live memory stats for the htop-style meter. Polled frequently,
-  // so it avoids the heavier /models path — only a quick Ollama /api/ps probe
-  // (best-effort) to report how much RAM the loaded model(s) hold.
+  // Lightweight live memory stats for the htop-style meter.
   if (req.method === 'GET' && req.url === '/memory') {
     const total = os.totalmem()
     const free = availableMemory()
-    let loaded = 0
-    try {
-      const psRes = await fetch(`${OLLAMA_BASE}/api/ps`)
-      const psData = await psRes.json()
-      loaded = (psData.models || []).reduce((a, m) => a + (m.size || 0), 0)
-    } catch {}
+    const loaded = modelReady
+      ? ggufTotalSize(process.env.ARISTO_MODEL_PATH) + ggufTotalSize(process.env.ARISTO_EMBED_MODEL_PATH)
+      : 0
     res.writeHead(200, { 'Content-Type': 'application/json' })
     res.end(JSON.stringify({ total, free, used: total - free, loaded }))
     return
@@ -1566,13 +1276,8 @@ const server = http.createServer(async (req, res) => {
         req.on('data', (c) => { data += c })
         req.on('end', () => { try { resolve(JSON.parse(data)) } catch (e) { reject(e) } })
       })
-      // The context being compacted already fits the window (Ollama truncates
-      // anything past it), so size the summarizer's input to the FULL window
-      // minus room for the summary output — a normally-compacted conversation is
-      // then summarized losslessly. (~2.5 chars/token is a conservative Hebrew
-      // ratio so we never exceed the token budget.)
       const SUMMARY_OUT = 2048
-      const ctxTokens = AGENT?.model?.context_length || 8192
+      const ctxTokens = AGENT?.model?.context_length || 32768
       const maxInChars = Math.max(4000, Math.round((ctxTokens - SUMMARY_OUT - 256) * 2.5))
       const transcript = (body.messages || []).map((m) => {
         const text = Array.isArray(m.parts)
@@ -1582,14 +1287,27 @@ const server = http.createServer(async (req, res) => {
           ? m.parts.filter((p) => p.type === 'tool-invocation').map((p) => `[כלי: ${p.toolInvocation?.toolName}]`).join(' ')
           : ''
         return `${m.role === 'user' ? 'משתמש' : 'אריסטו'}: ${[text, calls].filter(Boolean).join(' ')}`.trim()
-      }).join('\n\n').slice(-maxInChars)  // safety net only; normally the whole convo fits
-      const { text } = await generateText({
-        model: ollamaModel(currentModel),
-        maxTokens: SUMMARY_OUT,
-        prompt: `סכם את השיחה הבאה בין משתמש לעוזר. שמור על כל העובדות, ההחלטות, שמות הקבצים והממצאים הדרושים כדי להמשיך מכאן. כתוב סיכום תמציתי אך שלם בעברית.\n\n${transcript}\n\nסיכום:`,
+      }).join('\n\n').slice(-maxInChars)
+      const r = await fetch(`${LLAMA_BASE}/v1/chat/completions`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          model: currentModel,
+          stream: false,
+          temperature: 0,
+          max_tokens: SUMMARY_OUT,
+          ...thinkingKwargs(),
+          messages: [{
+            role: 'user',
+            content: `סכם את השיחה הבאה בין משתמש לעוזר. שמור על כל העובדות, ההחלטות, שמות הקבצים והממצאים הדרושים כדי להמשיך מכאן. כתוב סיכום תמציתי אך שלם בעברית.\n\n${transcript}\n\nסיכום:`,
+          }],
+        }),
       })
+      if (!r.ok) throw new Error(`llama-server /v1/chat/completions returned ${r.status}`)
+      const data = await r.json()
+      const text = data.choices?.[0]?.message?.content || ''
       res.writeHead(200, { 'Content-Type': 'application/json' })
-      res.end(JSON.stringify({ summary: (text || '').trim() }))
+      res.end(JSON.stringify({ summary: text.trim() }))
     } catch (e) {
       res.writeHead(500, { 'Content-Type': 'application/json' })
       res.end(JSON.stringify({ error: e.message }))
@@ -1598,7 +1316,7 @@ const server = http.createServer(async (req, res) => {
   }
 
 
-  // Speed check — runs the throughput benchmark and returns gen/prefill tok/s.
+  // Speed check — runs the throughput benchmark and returns gen tok/s.
   if (req.method === 'POST' && req.url === '/speedtest') {
     if (!AGENT || !currentModel) {
       res.writeHead(503, { 'Content-Type': 'application/json' })
@@ -1606,7 +1324,7 @@ const server = http.createServer(async (req, res) => {
       return
     }
     // Stream progress as SSE so the UI can animate a live speedometer. The client
-    // aborting the fetch closes the request, which aborts the in-flight Ollama call.
+    // aborting the fetch closes the request, which aborts the in-flight llama-server call.
     res.writeHead(200, {
       'Content-Type': 'text/event-stream',
       'Cache-Control': 'no-cache',
@@ -1628,19 +1346,11 @@ const server = http.createServer(async (req, res) => {
   console.log(`[api] ${req.method} ${req.url}`)
 
   if (req.method === 'POST' && req.url === '/chat') {
-    if (!AGENT) {
+    if (!AGENT || !currentModel) {
       res.writeHead(503, { 'Content-Type': 'application/json' })
       res.end(JSON.stringify({ error: agentLoadError || 'Agent package not loaded; the app cannot answer.' }))
       return
     }
-    await ensureCurrentModel()
-    if (!currentModel) {
-      res.writeHead(503, { 'Content-Type': 'application/json' })
-      res.end(JSON.stringify({ error: 'No models installed. Pull one with `ollama pull <model>`.' }))
-      return
-    }
-    // Parse request body. A rejection here used to be unhandled → the request got
-    // no response at all and the UI waited forever.
     let body
     try {
       body = await new Promise((resolve, reject) => {
@@ -1674,28 +1384,19 @@ const server = http.createServer(async (req, res) => {
       }
     }
 
-    // Real token streaming straight from Ollama (see streamChatResponse). The
-    // output is the AI SDK data-stream protocol, so useChat needs no changes.
+    // Real token streaming straight from llama-server (see streamChatResponse).
     const ac = new AbortController()
-    // Client-disconnect detection: req 'close' does NOT fire on mid-response
-    // disconnect in modern Node (it marks request-message completion), so an
-    // abandoned generation kept running and BLOCKED the next question behind
-    // Ollama's single-slot queue (reproduced: +52s TTFB after an abort). The
-    // reliable signal is the RESPONSE closing before we finished writing it.
     res.on('close', () => {
       if (!res.writableEnded) {
-        console.log('[api] client disconnected mid-response — aborting Ollama call')
+        console.log('[api] client disconnected mid-response — aborting llama-server call')
         ac.abort()
       }
     })
     pipeDataStreamToResponse(res, {
-      // Surface the real failure to the UI instead of a generic message. Ollama
-      // returns a 500 when it can't load the model, which on this air-gapped
-      // target almost always means not enough free RAM.
       onError: (error) => {
         const msg = (error && error.message) ? error.message : String(error)
         if (/internal server error|statuscode 500|\b500\b|memory|failed to load/i.test(msg)) {
-          return `The model could not generate a response — most likely not enough free RAM to load it. Close other apps and try again. (${msg})`
+          return `The model could not generate a response — most likely not enough free RAM/VRAM to load it. Close other apps and try again. (${msg})`
         }
         return msg
       },
@@ -1710,215 +1411,6 @@ const server = http.createServer(async (req, res) => {
       },
     })
     res.on('finish', () => console.log(`[api] response stream complete (${res.statusCode})`))
-    return
-  }
-
-  // ── Model Management ─────────────────────────────────────────────────────
-
-  // List available models with RAM info
-  if (req.method === 'GET' && req.url === '/models') {
-    await ensureCurrentModel()
-    try {
-      const [tagsRes, psRes] = await Promise.all([
-        fetch(`${OLLAMA_BASE}/api/tags`),
-        fetch(`${OLLAMA_BASE}/api/ps`).catch(() => null),
-      ])
-      const data = await tagsRes.json()
-      const psData = psRes ? await psRes.json().catch(() => ({ models: [] })) : { models: [] }
-      const loadedByName = new Map((psData.models || []).map(m => [m.name, m.size || 0]))
-      const loadedTotal = Array.from(loadedByName.values()).reduce((a, b) => a + b, 0)
-
-      const totalRAM = os.totalmem()
-      const freeRAM = availableMemory()
-      // Loaded models would be evicted on switch, so add them back when checking fit.
-      // For a model that's already loaded, exclude only its own size.
-      const effectiveFreeFor = (m) => freeRAM + loadedTotal - (loadedByName.get(m.name) || 0)
-
-      // Capabilities per model (cached — /api/show is cheap but N models × every
-      // poll adds up). Embedding-only models (bge-m3) must NOT be selectable as
-      // chat models; models without 'tools' can't run the agentic loop.
-      const caps = await Promise.all((data.models || []).map(async m => {
-        if (modelCapsCache.has(m.name)) return modelCapsCache.get(m.name)
-        try {
-          const r = await fetch(`${OLLAMA_BASE}/api/show`, {
-            method: 'POST', headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ model: m.name }),
-          })
-          const c = (await r.json()).capabilities || []
-          modelCapsCache.set(m.name, c)
-          return c
-        } catch { return [] }
-      }))
-      // Allowlist from the agent package: the models validated for the agentic
-      // tool loop (the app's only mode — RAG mode was removed).
-      const validated = new Set([AGENT?.model?.id, ...(AGENT?.agentic_models || [])].filter(Boolean))
-      const installedList = (data.models || [])
-        .map((m, i) => ({ m, c: caps[i] }))
-        .filter(({ c }) => c.includes('completion'))   // hide embedding-only models
-        // Only the package-validated models are selectable. Other pulled models
-        // stay hidden; if the agent package failed to load, fall back to listing
-        // everything rather than an empty picker.
-        .filter(({ m }) => validated.size === 0 || validated.has(m.name))
-        .map(({ m, c }) => ({
-          name: m.name,
-          size: m.size,
-          parameterSize: m.details?.parameter_size || null,
-          quantization: m.details?.quantization_level || null,
-          family: m.details?.family || null,
-          fitsInRAM: m.size < effectiveFreeFor(m) * 0.9,
-          toolsCapable: c.includes('tools'),           // the agentic loop needs this
-          validated: validated.has(m.name),            // in the agent package (tested)
-          installed: true,
-        }))
-      // Only installed models are offered: a package model that is not on disk
-      // is left out of the picker rather than shown as unavailable.
-      const models = installedList
-        // validated first, then by size — the tested models lead the list
-        .sort((a, b) => (b.validated - a.validated) || (a.size - b.size))
-
-      res.writeHead(200, { 'Content-Type': 'application/json' })
-      res.end(JSON.stringify({
-        currentModel,
-        models,
-        memory: {
-          total: totalRAM,
-          free: freeRAM,
-          loaded: loadedTotal,
-        }
-      }))
-    } catch (err) {
-      res.writeHead(500, { 'Content-Type': 'application/json' })
-      res.end(JSON.stringify({ error: err.message }))
-    }
-    return
-  }
-
-  // Select a model
-  // Eject — unload the resident model(s) from RAM to free memory. The next
-  // message reloads the model cold (so the first answer after ejecting is slower).
-  if (req.method === 'POST' && req.url === '/models/eject') {
-    try {
-      const psRes = await fetch(`${OLLAMA_BASE}/api/ps`).catch(() => null)
-      const psData = psRes ? await psRes.json().catch(() => ({ models: [] })) : { models: [] }
-      const loaded = psData.models || []
-      for (const m of loaded) {
-        try {
-          await fetch(`${OLLAMA_BASE}/api/generate`, {
-            method: 'POST', headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ model: m.name, prompt: '', keep_alive: 0 }),
-          })
-          console.log(`[api] ejected model from RAM: ${m.name}`)
-        } catch (e) { console.warn(`[api] failed to eject ${m.name}: ${e.message}`) }
-      }
-      res.writeHead(200, { 'Content-Type': 'application/json' })
-      res.end(JSON.stringify({ success: true, ejected: loaded.map(m => m.name) }))
-    } catch (err) {
-      res.writeHead(500, { 'Content-Type': 'application/json' })
-      res.end(JSON.stringify({ error: err.message }))
-    }
-    return
-  }
-
-  if (req.method === 'POST' && req.url === '/models/select') {
-    const body = await new Promise((resolve, reject) => {
-      let data = ''
-      req.on('data', chunk => { data += chunk })
-      req.on('end', () => {
-        try { resolve(JSON.parse(data)) }
-        catch (e) { reject(e) }
-      })
-    })
-
-    if (!body.model) {
-      res.writeHead(400, { 'Content-Type': 'application/json' })
-      res.end(JSON.stringify({ error: 'Missing model field' }))
-      return
-    }
-
-    // Same allowlist as GET /models: only package-validated models are selectable.
-    const allowed = new Set([AGENT?.model?.id, ...(AGENT?.agentic_models || [])].filter(Boolean))
-    if (allowed.size > 0 && !allowed.has(body.model)) {
-      res.writeHead(403, { 'Content-Type': 'application/json' })
-      res.end(JSON.stringify({ error: `Model "${body.model}" is not one of the validated models (${[...allowed].join(', ')})` }))
-      return
-    }
-
-    const freeRAM = availableMemory()
-
-    // Check if model exists in Ollama
-    try {
-      const [tagsRes, psRes] = await Promise.all([
-        fetch(`${OLLAMA_BASE}/api/tags`),
-        fetch(`${OLLAMA_BASE}/api/ps`).catch(() => null),
-      ])
-      const data = await tagsRes.json()
-      const psData = psRes ? await psRes.json().catch(() => ({ models: [] })) : { models: [] }
-      const match = (data.models || []).find(m => m.name === body.model)
-
-      if (!match) {
-        res.writeHead(404, { 'Content-Type': 'application/json' })
-        res.end(JSON.stringify({ error: `Model "${body.model}" not found. Pull it first with: ollama pull ${body.model}` }))
-        return
-      }
-
-      // Models other than the requested one would be evicted when this one loads.
-      const evictableSize = (psData.models || [])
-        .filter(m => m.name !== body.model)
-        .reduce((a, m) => a + (m.size || 0), 0)
-      const effectiveFree = freeRAM + evictableSize
-
-      // Report whether it comfortably fits, but do NOT block the switch — the user
-      // may choose to load a tight model anyway (we evict others first to free RAM).
-      const fitsInRAM = match.size < effectiveFree * 0.9
-      if (!fitsInRAM) console.warn(`[api] loading ${body.model} despite tight RAM (needs ${(match.size/1e9).toFixed(1)}GB, ~${(effectiveFree/1e9).toFixed(1)}GB free after eviction)`)
-
-      // Evict other resident CHAT models before loading the new one (belt-and-
-      // suspenders alongside OLLAMA_MAX_LOADED_MODELS=2) — but NEVER the embedding
-      // model: it co-resides by design (semantic search / RAG), and evicting it on
-      // every switch silently forces a reload on the next search.
-      const others = (psData.models || []).filter(m => m.name !== body.model && !m.name.startsWith(EMBED_MODEL))
-      for (const m of others) {
-        try {
-          await fetch(`${OLLAMA_BASE}/api/generate`, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ model: m.name, prompt: '', keep_alive: 0 })
-          })
-          console.log(`[api] evicted model: ${m.name}`)
-        } catch (e) {
-          console.warn(`[api] failed to evict ${m.name}: ${e.message}`)
-        }
-      }
-
-      // Eager-load the new model. Empty prompt with keep_alive triggers
-      // Ollama to allocate weights/KV cache and return once the runner is
-      // ready — so the client knows the model is actually usable.
-      console.log(`[api] loading model: ${body.model}`)
-      const loadStart = Date.now()
-      try {
-        await fetch(`${OLLAMA_BASE}/api/generate`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          // keep_alive -1: consistent with the chat path — a switched model must
-          // not silently unload after 5 idle minutes (before-quit unloads it).
-          body: JSON.stringify({ model: body.model, prompt: '', keep_alive: -1, stream: false })
-        })
-        console.log(`[api] model loaded in ${((Date.now() - loadStart) / 1000).toFixed(1)}s`)
-      } catch (e) {
-        console.error(`[api] eager load failed: ${e.message}`)
-        res.writeHead(500, { 'Content-Type': 'application/json' })
-        res.end(JSON.stringify({ error: `Failed to load model: ${e.message}` }))
-        return
-      }
-
-      currentModel = body.model
-      console.log(`[api] model switched to: ${currentModel}`)
-      res.writeHead(200, { 'Content-Type': 'application/json' })
-      res.end(JSON.stringify({ success: true, model: currentModel, fitsInRAM, loadMs: Date.now() - loadStart }))
-    } catch (err) {
-      res.writeHead(500, { 'Content-Type': 'application/json' })
-      res.end(JSON.stringify({ error: err.message }))
-    }
     return
   }
 
@@ -2090,8 +1582,8 @@ const learning = createLearning({
     reprimeSystemPrompt()
   },
   currentModel: () => currentModel,
-  numCtx: AGENT?.model?.context_length || 8192,
-  streamOneOllamaTurn,
+  numCtx: AGENT?.model?.context_length || 32768,
+  streamOneLlamaTurn,
   listDirectory: (args) => TOOL_IMPLS.list_directory(args),
   listDocs: () => { try { return walkDir(DOCS_PATH) } catch { return [] } },
   pipeDataStreamToResponse,
@@ -2104,68 +1596,60 @@ server.listen(Number(process.env.ARISTO_API_PORT ?? 3001), () => {
   warmUpModel()
 })
 
-// Warm-up: load the model into memory at startup (behind the app's boot splash) so
-// the user's FIRST question isn't slowed by a cold model load. Empty prompt +
-// keep_alive tells Ollama to allocate weights/KV cache and stay resident; it returns
-// once the runner is ready. Best-effort — retries a few times while Ollama finishes
-// starting, and never blocks the server.
+// Warm-up: wait for llama-server to finish loading qwen3.8-27b (/health -> 200),
+// then prime the system+tools prompt prefix so the user's FIRST question is fast.
 async function warmUpModel() {
   const sleep = (ms) => new Promise(res => setTimeout(res, ms))
   try {
-    if (!AGENT) { modelError = agentLoadError || 'Agent package not loaded.'; console.warn('[api] warm-up skipped: no agent package'); return }
-    // 1) Wait (up to ~60s) for Ollama's HTTP API to come up — spawned in parallel.
-    let up = false
-    for (let i = 0; i < 60 && !up; i++) {
-      try { up = (await fetch(`${OLLAMA_BASE}/api/version`)).ok } catch { /* not yet */ }
-      if (!up) await sleep(1000)
+    if (!AGENT || !currentModel) {
+      modelError = agentLoadError || 'Agent package not loaded.'
+      console.warn('[api] warm-up skipped: no agent package')
+      return
     }
-    if (!up) { modelError = 'The Ollama service did not start.'; console.warn('[api] warm-up: Ollama did not come up'); return }
-
-    const model = await ensureCurrentModel()
-    if (!model) { modelError = 'No model is installed.'; console.warn('[api] warm-up: no model available'); return }
+    const t0 = Date.now()
+    // 1) Wait (up to ~5 min) for llama-server's /health to return 200.
+    //    llama-server returns 503 while loading weights into RAM/VRAM.
+    let up = false
+    for (let i = 0; i < 300 && !up; i++) {
+      try {
+        const h = await fetch(`${LLAMA_BASE}/health`)
+        if (h.ok) { up = true; break }
+      } catch { /* not listening yet */ }
+      await sleep(1000)
+    }
+    if (!up) {
+      modelError = memoryHint() || `llama-server did not become ready. Ensure ${AGENT.model?.file || 'qwen3.8 GGUF'} is in resources/models and check the llama log.`
+      console.warn(`[api] warm-up: ${modelError}`)
+      return
+    }
 
     // 2) One warm-up generation through the SAME path as a real chat (system
-    // prompt + tool schemas) so Ollama doesn't just load the weights — it also
-    // PREFILLS and caches that large fixed prefix. With an empty-prompt warm-up the
-    // first real question still paid the full system-prompt prefill (~90s on CPU)
-    // and only later questions were fast (served from Ollama's prompt cache).
-    // Priming the real prefix here moves that cost into startup, behind the loader,
-    // so the FIRST answer is fast too. Same numCtx (via ollamaModel) as chat, so no
-    // model reload happens on the first real request.
-    const t0 = Date.now()
-    // Tools in Ollama's format, matching what the chat path sends (same builder),
-    // so the prefilled system+tools prefix is the SAME token sequence the first
-    // real question uses and Ollama serves it from its prompt cache.
-    const ollamaTools = buildOllamaTools()
-    // Non-streaming /api/chat blocks until the model is loaded AND the prompt is
-    // prefilled, and returns a real HTTP status we can check (keep_alive -1 keeps
-    // it resident; same num_ctx as chat -> no reload on the first request).
-    const r = await fetch(`${OLLAMA_BASE}/api/chat`, {
+    // prompt + tool schemas) so llama-server prefills and caches that fixed prefix.
+    const tools = buildTools()
+    const r = await fetch(`${LLAMA_BASE}/v1/chat/completions`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
-        model,
+        model: currentModel,
         messages: [{ role: 'system', content: currentSystemPrompt }, { role: 'user', content: 'hi' }],
-        tools: ollamaTools.length ? ollamaTools : undefined,
+        tools: tools.length ? tools : undefined,
         stream: false,
-        keep_alive: -1,
-        options: { num_ctx: AGENT?.model?.context_length || undefined, num_thread: NUM_THREAD },
+        max_tokens: 1,
+        temperature: 0,
+        ...thinkingKwargs(),
       }),
     })
     if (r.ok) {
       modelReady = true
       modelError = null
-      console.log(`[api] warmed up model ${model} (weights + prompt prefix) in ${((Date.now() - t0) / 1000).toFixed(1)}s`)
+      console.log(`[api] warmed up model ${currentModel} (weights + prompt prefix) in ${((Date.now() - t0) / 1000).toFixed(1)}s`)
     } else {
       const detail = (await r.text().catch(() => '')).slice(0, 300)
-      modelError = (await memoryHint(model)) || `The model failed to load (HTTP ${r.status}).${detail ? ' ' + detail : ''}`
+      modelError = memoryHint() || `The model failed to warm up (HTTP ${r.status}).${detail ? ' ' + detail : ''}`
       console.warn(`[api] warm-up returned HTTP ${r.status}: ${modelError}`)
     }
   } catch (e) {
-    // Don't claim the model is ready when it isn't — report the real reason
-    // (memory hint when it won't fit) so the UI shows it instead of a perpetual
-    // loader followed by a silent failure.
-    modelError = (await memoryHint(currentModel)) || `Warm-up failed: ${e.message}`
+    modelError = memoryHint() || `Warm-up failed: ${e.message}`
     console.warn(`[api] ${modelError}`)
   }
 }

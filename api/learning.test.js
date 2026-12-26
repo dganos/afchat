@@ -1,4 +1,4 @@
-// Continuous Learning store + compile helpers — no server, no Ollama.
+// Continuous Learning store + compile helpers — no server, no llama-server.
 // Run: node api/learning.test.js
 
 const fs = require('fs')
@@ -17,9 +17,9 @@ const L = createLearning({
   packagePrompt: () => 'BASE PROMPT\nline two',
   currentPrompt: () => prompt,
   applyPrompt: (t) => { prompt = t; applied.push(t) },
-  currentModel: () => 'm',
-  numCtx: 8192,
-  streamOneOllamaTurn: async () => { throw new Error('not used') },
+  currentModel: () => 'qwen3.8-27b',
+  numCtx: 32768,
+  streamOneLlamaTurn: async () => { throw new Error('not used') },
   listDirectory: async () => 'a.md\nb.md',
   listDocs: () => ['a.md', 'b.md'],
   pipeDataStreamToResponse: () => {},

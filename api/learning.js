@@ -383,7 +383,7 @@ function validateProposal(args, { feedbackIds, ruleCount, docs }) {
   }
 }
 
-// UI messages → Ollama messages, KEEPING tool calls and results (unlike the QA
+// UI messages → OpenAI chat messages, KEEPING tool calls and results (unlike the QA
 // loop) so earlier ask_admin answers stay in the compiler's context.
 function flattenCompileMessages(uiMessages) {
   const out = []
@@ -400,8 +400,13 @@ function flattenCompileMessages(uiMessages) {
       if (p.type === 'tool-invocation') {
         const ti = p.toolInvocation
         if (ti.state !== 'result') continue
-        out.push({ role: 'assistant', content: text, tool_calls: [{ function: { name: ti.toolName, arguments: ti.args || {} } }] })
-        out.push({ role: 'tool', content: typeof ti.result === 'string' ? ti.result : JSON.stringify(ti.result) })
+        const tcId = ti.toolCallId || `call_hist_${out.length}_${ti.toolName}`
+        out.push({
+          role: 'assistant',
+          content: text || null,
+          tool_calls: [{ id: tcId, type: 'function', function: { name: ti.toolName, arguments: JSON.stringify(ti.args || {}) } }],
+        })
+        out.push({ role: 'tool', tool_call_id: tcId, content: typeof ti.result === 'string' ? ti.result : JSON.stringify(ti.result) })
         text = ''
       }
     }
@@ -414,7 +419,7 @@ function flattenCompileMessages(uiMessages) {
 //
 // deps (from chat.js):
 //   dataDir, packagePrompt(), currentPrompt(), applyPrompt(text), currentModel(),
-//   numCtx, streamOneOllamaTurn, listDirectory(args), listDocs(), pipeDataStreamToResponse,
+//   numCtx, streamOneLlamaTurn, listDirectory(args), listDocs(), pipeDataStreamToResponse,
 //   formatDataStreamPart
 function createLearning(deps) {
   const store = createStore(deps.dataDir)
@@ -465,15 +470,23 @@ function createLearning(deps) {
 
     for (let step = 0; step < MAX_COMPILE_STEPS; step++) {
       send('start_step', { messageId: `compile-${rid}-step-${step}` })
-      const turn = await deps.streamOneOllamaTurn({
-        messages, ollamaTools: COMPILE_TOOLS, temp: 0, numCtx: deps.numCtx, send, signal, knownTools: COMPILE_TOOL_NAMES,
+      const turn = await deps.streamOneLlamaTurn({
+        messages, tools: COMPILE_TOOLS, temp: 0, send, signal, knownTools: COMPILE_TOOL_NAMES,
       })
       promptTokens += turn.promptTokens
       completionTokens += turn.completionTokens
       const usage = { promptTokens: turn.promptTokens, completionTokens: turn.completionTokens }
 
       if (turn.toolCalls.length) {
-        messages.push({ role: 'assistant', content: turn.content || '', tool_calls: turn.toolCalls.map((tc) => ({ function: { name: tc.name, arguments: tc.args } })) })
+        messages.push({
+          role: 'assistant',
+          content: turn.content || null,
+          tool_calls: turn.toolCalls.map((tc) => ({
+            id: tc.id,
+            type: 'function',
+            function: { name: tc.name, arguments: JSON.stringify(tc.args || {}) },
+          })),
+        })
         let stop = false
         for (const tc of turn.toolCalls) {
           if (tc.name === 'ask_admin') {
@@ -502,7 +515,7 @@ function createLearning(deps) {
             result = { error: `Unknown tool ${tc.name}` }
           }
           send('tool_result', { toolCallId: id, result })
-          messages.push({ role: 'tool', content: typeof result === 'string' ? result : JSON.stringify(result) })
+          messages.push({ role: 'tool', tool_call_id: tc.id, content: typeof result === 'string' ? result : JSON.stringify(result) })
           if (stop) break
         }
         send('finish_step', { finishReason: 'tool-calls', usage, isContinued: false })

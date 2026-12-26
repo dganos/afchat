@@ -4,7 +4,6 @@ import { useState, useRef, useEffect } from 'react'
 import { X, Settings2, Zap, FileText, Trash2, RotateCcw } from 'lucide-react'
 import { Speedometer } from '@/components/speedometer'
 import { HelicopterLoader } from '@/components/helicopter-loader'
-import { ModelSelector } from '@/components/model-selector'
 
 const API = 'http://localhost:3001'
 
@@ -123,12 +122,6 @@ export function SettingsPanel({ open, onClose, settings, onSettingsChange, onCle
 
         {/* Settings */}
         <div className="flex-1 overflow-y-auto">
-          {/* Model section */}
-          <div className="px-4 py-3 border-b">
-            <h3 className="text-xs font-medium text-muted-foreground mb-2">Model</h3>
-            <ModelSelector inline />
-          </div>
-
           {/* Speed check section */}
           <div className="px-4 py-3 border-b">
             <h3 className="text-xs font-medium text-muted-foreground mb-2">Speed check</h3>

@@ -1,7 +1,7 @@
 node_modules/
 .DS_Store
 resources/models/
-resources/ollama/
+resources/llama/
 .next/
 out/
 dist/
@@ -29,10 +29,10 @@ afchat_lab/**/__pycache__/
 # git. Generated PDF reports stay out.
 afchat_lab/*.pdf
 
-# Local Ollama wiring (symlinks to the machine's binary + model store). The model
-# weights (~4.8 GB) are NOT in git — too large for free LFS; obtained per-machine.
+# Local llama.cpp wiring (symlinks or extracted binaries + GGUF model files).
+# Model weights are NOT in git — too large for free LFS; obtained per-machine.
 resources/models
-resources/ollama
+resources/llama
 
 # Generated local embedding caches (bge-m3 vectors) — regenerated on demand
 .embed_cache_*.json

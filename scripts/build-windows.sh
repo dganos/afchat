@@ -1,21 +1,14 @@
 #!/usr/bin/env bash
-# Build Windows x64 portable bundles of Aristo on macOS.
+# Build Windows x64 portable bundles of Aristo (llama.cpp + qwen3.8-27b + bge-m3) on macOS.
 #
 # Outputs (split so model changes don't force re-uploading the whole bundle):
-#   dist/Aristo-Windows-app.zip      ~800 MB  (code + Electron + ollama runtime)
-#   dist/Aristo-Windows-models.zip   ~3.6 GB  (resources/models only)
+#   dist/Aristo-Windows-app.zip      code + Electron + llama.cpp Windows runtime
+#   dist/Aristo-Windows-models.zip   resources/models/*.gguf only
 #
-# On Windows, extract BOTH zips to the same folder. They merge cleanly because
-# they don't share any files — only the empty parent dirs overlap.
-#
-# Usage:  ./scripts/build-windows.sh           # incremental
-#         BUILD_FORCE=1 ./scripts/build-windows.sh   # force rebuild of both
-#
-# Hash-based cache:
-#   - Two independent hashes: app inputs vs model manifests
-#   - Stored in .build-cache/win-app.sha256 and win-models.sha256
-#   - Re-zips only the portion(s) whose inputs changed
-#   - Failed builds leave previous hashes intact
+# Usage:  ./scripts/build-windows.sh
+#         BUILD_FORCE=1 ./scripts/build-windows.sh
+#         LLAMA_CUDA=none ./scripts/build-windows.sh     # CPU-only runtime (default: cuda-12.4)
+#         LLAMA_TAG=b13712 ./scripts/build-windows.sh    # pin llama.cpp release tag
 
 set -euo pipefail
 
@@ -27,12 +20,9 @@ CACHE_DIR="$ROOT/.build-cache"
 APP_HASH_FILE="$CACHE_DIR/win-app.sha256"
 MODELS_HASH_FILE="$CACHE_DIR/win-models.sha256"
 
-# Ollama runtime cache lives under .build-cache so macOS doesn't clean it
-# (vs $TMPDIR which differs from /tmp and can be auto-purged).
-OLLAMA_ZIP="$CACHE_DIR/ollama-win.zip"
-OLLAMA_URL="https://github.com/ollama/ollama/releases/latest/download/ollama-windows-amd64.zip"
+LLAMA_CUDA="${LLAMA_CUDA:-cuda-12.4}"   # cuda-12.4 | cuda-13.5 | none
+LLAMA_TAG="${LLAMA_TAG:-}"
 
-EXCLUDE_FAMILY="gemma4"   # model family to leave out of the build
 APP_ZIP="$ROOT/dist/Aristo-Windows-app.zip"
 MODELS_ZIP="$ROOT/dist/Aristo-Windows-models.zip"
 SCRIPT_PATH="scripts/build-windows.sh"
@@ -40,15 +30,24 @@ SCRIPT_PATH="scripts/build-windows.sh"
 [[ "$(uname)" == "Darwin" ]] || { echo "ERROR: this script must run on macOS." >&2; exit 1; }
 mkdir -p "$CACHE_DIR"
 
+resolve_llama_tag() {
+  if [[ -n "$LLAMA_TAG" ]]; then echo "$LLAMA_TAG"; return; fi
+  curl -fsSL -H "Accept: application/vnd.github+json" -H "User-Agent: aristo-build" \
+    "https://api.github.com/repos/ggml-org/llama.cpp/releases?per_page=10" \
+    | python3 -c 'import json, re, sys
+for r in json.load(sys.stdin):
+    if re.match(r"^b\d+$", r.get("tag_name", "")):
+        print(r["tag_name"]); sys.exit(0)
+sys.exit("Could not find a b-numbered llama.cpp release tag")'
+}
+
 # ── Hashes ───────────────────────────────────────────────────────────────────
-# Model blobs are content-addressed (sha256 in filename), so manifests capture
-# any content change without rereading the blobs themselves.
 hash_files() { sort -u | tr '\n' '\0' | xargs -0 shasum -a 256 2>/dev/null | sort | shasum -a 256 | awk '{print $1}'; }
 
 compute_app_hash() {
   local paths=(
     main.js preload.js
-    api app components lib
+    api app components lib packages
     package.json package-lock.json
     next.config.js tailwind.config.js postcss.config.js
     jsconfig.json components.json
@@ -63,7 +62,8 @@ compute_app_hash() {
 }
 
 compute_models_hash() {
-  find resources/models/manifests -type f -not -path "*/$EXCLUDE_FAMILY/*" 2>/dev/null | hash_files
+  # Name + size of *.gguf files in resources/models (fast, avoids hashing 18 GB).
+  find resources/models -maxdepth 1 -type f -name '*.gguf' -exec stat -f '%N:%z' {} + 2>/dev/null | sort | shasum -a 256 | awk '{print $1}'
 }
 
 APP_HASH=$(compute_app_hash)
@@ -93,7 +93,8 @@ if [[ "$APP_FRESH" == "true" && "$MODELS_FRESH" == "true" ]]; then
   exit 0
 fi
 
-echo "==> Build plan:"
+TAG=$(resolve_llama_tag)
+echo "==> Build plan (llama.cpp $TAG, backend=$LLAMA_CUDA):"
 echo "    app    zip: $([ "$APP_FRESH"    = "true" ] && echo "skip (fresh)" || echo "REBUILD")"
 echo "    models zip: $([ "$MODELS_FRESH" = "true" ] && echo "skip (fresh)" || echo "REBUILD")"
 
@@ -102,86 +103,60 @@ restore() {
   local code=$?
   echo
   echo "==> Restoring local state..."
-  if [[ -d "$STASH/manifests/$EXCLUDE_FAMILY" ]]; then
-    mkdir -p "resources/models/manifests/registry.ollama.ai/library/$EXCLUDE_FAMILY"
-    mv "$STASH/manifests/$EXCLUDE_FAMILY"/* \
-       "resources/models/manifests/registry.ollama.ai/library/$EXCLUDE_FAMILY/" 2>/dev/null || true
+  if [[ -d "$STASH/llama-local" ]]; then
+    rm -rf resources/llama
+    mv "$STASH/llama-local" resources/llama
   fi
-  if [[ -d "$STASH/blobs" ]]; then
-    mv "$STASH/blobs"/* resources/models/blobs/ 2>/dev/null || true
-  fi
-  if [[ -f "$STASH/ollama-mac" ]]; then
-    mv "$STASH/ollama-mac" resources/ollama/ollama
-    chmod +x resources/ollama/ollama
-  fi
-  rm -f resources/ollama/ollama.exe resources/ollama/vc_redist.x64.exe
-  rm -rf resources/ollama/lib
   rm -rf "$STASH"
   if [[ $code -eq 0 ]]; then echo "    done"; else echo "    done (build failed with exit $code)"; fi
 }
 trap restore EXIT
 
-# ── Pre-flight ───────────────────────────────────────────────────────────────
-free_gb=$(df -g "$ROOT" | awk 'NR==2 {print $4}')
-if (( free_gb < 15 )); then
-  echo "WARNING: only ${free_gb} GB free. Build needs ~15 GB headroom." >&2
+# ── 1. Stash local macOS llama runtime ───────────────────────────────────────
+echo "==> [1/4] Stashing local resources/llama"
+mkdir -p "$STASH"
+if [[ -d resources/llama ]]; then
+  mv resources/llama "$STASH/llama-local"
 fi
+mkdir -p resources/llama
 
-# ── 1. Stash gemma4 models + Mac ollama ──────────────────────────────────────
-echo "==> [1/5] Stashing $EXCLUDE_FAMILY models"
-mkdir -p "$STASH/manifests/$EXCLUDE_FAMILY" "$STASH/blobs"
-
-excl_dir="resources/models/manifests/registry.ollama.ai/library/$EXCLUDE_FAMILY"
-if [[ -d "$excl_dir" ]] && [[ -n "$(ls -A "$excl_dir" 2>/dev/null)" ]]; then
-  excl_blobs=$(grep -hoE 'sha256:[a-f0-9]{64}' "$excl_dir"/* 2>/dev/null | sed 's/sha256://' | sort -u)
-  keep_blobs=$(find resources/models/manifests -type f -not -path "*/$EXCLUDE_FAMILY/*" \
-               -exec grep -hoE 'sha256:[a-f0-9]{64}' {} + 2>/dev/null | sed 's/sha256://' | sort -u)
-  unique_blobs=$(comm -23 <(echo "$excl_blobs") <(echo "$keep_blobs"))
-
-  for f in "$excl_dir"/*; do
-    [[ -f "$f" ]] && mv "$f" "$STASH/manifests/$EXCLUDE_FAMILY/"
-  done
-  while IFS= read -r h; do
-    [[ -n "$h" ]] && mv "resources/models/blobs/sha256-$h" "$STASH/blobs/" 2>/dev/null || true
-  done <<< "$unique_blobs"
-
-  echo "    stashed $(ls "$STASH/manifests/$EXCLUDE_FAMILY" | wc -l | tr -d ' ') manifest(s), $(ls "$STASH/blobs" | wc -l | tr -d ' ') blob(s)"
+# ── 2. Fetch Windows llama.cpp runtime ───────────────────────────────────────
+echo "==> [2/4] Fetching Windows llama.cpp runtime ($TAG, $LLAMA_CUDA)"
+if [[ "$LLAMA_CUDA" == "none" ]]; then
+  BIN_ASSET="llama-${TAG}-bin-win-cpu-x64.zip"
 else
-  echo "    no $EXCLUDE_FAMILY models to stash"
+  BIN_ASSET="llama-${TAG}-bin-win-${LLAMA_CUDA}-x64.zip"
 fi
+BIN_ZIP="$CACHE_DIR/$BIN_ASSET"
+BIN_URL="https://github.com/ggml-org/llama.cpp/releases/download/${TAG}/${BIN_ASSET}"
 
-mv resources/ollama/ollama "$STASH/ollama-mac"
-
-# ── 2. Get Windows ollama runtime ────────────────────────────────────────────
-echo "==> [2/5] Fetching Windows ollama runtime"
-if [[ -f "$OLLAMA_ZIP" ]] && unzip -t "$OLLAMA_ZIP" >/dev/null 2>&1; then
-  echo "    using cached $OLLAMA_ZIP"
+if [[ -f "$BIN_ZIP" ]] && unzip -t "$BIN_ZIP" >/dev/null 2>&1; then
+  echo "    using cached $BIN_ZIP"
 else
-  echo "    downloading $OLLAMA_URL ..."
-  curl -L --fail -o "$OLLAMA_ZIP" "$OLLAMA_URL"
+  echo "    downloading $BIN_URL ..."
+  curl -L --fail -o "$BIN_ZIP" "$BIN_URL"
+fi
+unzip -j -o "$BIN_ZIP" "*llama-server.exe" "*.dll" -d resources/llama/ >/dev/null 2>&1 || true
+
+if [[ "$LLAMA_CUDA" != "none" ]]; then
+  CUDART_ASSET="cudart-llama-bin-win-${LLAMA_CUDA}-x64.zip"
+  CUDART_ZIP="$CACHE_DIR/${TAG}-${CUDART_ASSET}"
+  CUDART_URL="https://github.com/ggml-org/llama.cpp/releases/download/${TAG}/${CUDART_ASSET}"
+  if [[ -f "$CUDART_ZIP" ]] && unzip -t "$CUDART_ZIP" >/dev/null 2>&1; then
+    echo "    using cached $CUDART_ZIP"
+  else
+    echo "    downloading $CUDART_URL ..."
+    curl -L --fail -o "$CUDART_ZIP" "$CUDART_URL"
+  fi
+  unzip -j -o "$CUDART_ZIP" "*.dll" -d resources/llama/ >/dev/null 2>&1 || true
 fi
 
-echo "==> [3/5] Extracting CPU runtime (full lib/ollama minus GPU)"
-# Extract ollama.exe + the WHOLE lib/ollama (a hand-picked subset misses DLLs and
-# fails on Windows with "missing inference DLLs"). The GPU runtimes live in nested
-# lib/ollama/cuda_v*/ (and rocm*/) dirs and are huge — drop them for an 8 GB CPU-only
-# target, but first promote the small MSVC runtime DLLs they carry up to lib/ollama/
-# so the CPU runners find them even if the box lacks the VC++ redistributable.
-# (unzip returns non-zero on unmatched patterns, harmless here — tolerate, then verify.)
-set +e
-unzip -o "$OLLAMA_ZIP" "ollama.exe" "lib/ollama/*" -d resources/ollama/ >/dev/null 2>&1
-set -e
-for d in resources/ollama/lib/ollama/cuda_v12 resources/ollama/lib/ollama/cuda_v13; do
-  [[ -d "$d" ]] && cp "$d"/msvcp140*.dll "$d"/vcruntime140*.dll "$d"/concrt140.dll "$d"/vccorlib140.dll \
-     resources/ollama/lib/ollama/ 2>/dev/null || true
-done
-rm -rf resources/ollama/lib/ollama/cuda_v* resources/ollama/lib/ollama/rocm* resources/ollama/lib/ollama/hip* 2>/dev/null || true
-[[ -f resources/ollama/ollama.exe && -f resources/ollama/lib/ollama/ggml-base.dll ]] \
-  || { echo "ERROR: ollama runtime extraction incomplete (ollama.exe / ggml-base.dll missing)." >&2; exit 1; }
-echo "    $(du -sh resources/ollama | cut -f1) total, $(ls resources/ollama/lib/ollama/*.dll 2>/dev/null | wc -l | tr -d ' ') CPU DLLs"
+[[ -f resources/llama/llama-server.exe ]] \
+  || { echo "ERROR: llama-server.exe was not extracted." >&2; exit 1; }
+echo "    $(du -sh resources/llama | cut -f1) total, $(ls resources/llama/*.dll 2>/dev/null | wc -l | tr -d ' ') DLLs"
 
 # ── 3. Build win-unpacked ────────────────────────────────────────────────────
-echo "==> [4/5] Building win-unpacked (electron-builder --dir)"
+echo "==> [3/4] Building win-unpacked (electron-builder --dir)"
 rm -rf dist
 npx next build >/dev/null 2>&1
 npx electron-builder --win --x64 --dir 2>&1 | grep -E "•|warning|error" || true
@@ -189,7 +164,7 @@ npx electron-builder --win --x64 --dir 2>&1 | grep -E "•|warning|error" || tru
 [[ -d dist/win-unpacked ]] || { echo "ERROR: dist/win-unpacked was not produced." >&2; exit 1; }
 
 # ── 4. Zip selectively ───────────────────────────────────────────────────────
-echo "==> [5/5] Creating zip(s)"
+echo "==> [4/4] Creating zip(s)"
 
 if [[ "$APP_FRESH" != "true" ]]; then
   echo "    app zip..."
@@ -200,8 +175,10 @@ if [[ "$APP_FRESH" != "true" ]]; then
 fi
 
 if [[ "$MODELS_FRESH" != "true" ]]; then
-  echo "    models zip..."
+  echo "    models zip (GGUF)..."
   rm -f "$MODELS_ZIP"
+  mkdir -p dist/win-unpacked/resources/models
+  cp -f resources/models/*.gguf dist/win-unpacked/resources/models/ 2>/dev/null || true
   ( cd dist && zip -r0 -q "$(basename "$MODELS_ZIP")" win-unpacked/resources/models )
   echo "$MODELS_HASH" > "$MODELS_HASH_FILE"
   echo "      $(du -sh "$MODELS_ZIP" | cut -f1)"
