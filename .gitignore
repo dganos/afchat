@@ -37,5 +37,13 @@ resources/llama
 # Generated local embedding caches (bge-m3 vectors) — regenerated on demand
 .embed_cache_*.json
 **/.embed_cache_*.json
+.embed_cache_*.bin
+**/.embed_cache_*.bin
+.embed_cache_*.meta.json
+**/.embed_cache_*.meta.json
 afchat_lab/results_124_long_rag/
 .claude/worktrees/
+
+# 10K-page E2E benchmark corpus, questions, and run artifacts
+bench-data/
+

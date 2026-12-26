@@ -69,13 +69,25 @@
   "tools": [
     {
       "name": "list_directory",
-      "description": "List the documents as a CATALOG: one line per file with the document's title and its main section headings. Call it first and pick the document whose TOPIC (name, title, or headings) matches the question. Use \".\" or the corpus root for the top-level documents folder.",
+      "description": "List the documents as a CATALOG: one line per file with the document's title and (when concise) its main section headings. On large corpora it automatically switches to compact title-only lines so all documents stay visible; pass `filter` or `offset`/`limit` to view full section headings for matching documents. Call it first and pick the document whose TOPIC matches the question. Use \".\" for the root documents folder.",
       "parameters": {
         "type": "object",
         "properties": {
           "path": {
             "type": "string",
             "description": "Directory to list. Use \".\" for the root documents folder."
+          },
+          "filter": {
+            "type": "string",
+            "description": "Optional case-insensitive keyword to filter documents by filename, title, or section headings (returns full section headings for matching documents)."
+          },
+          "offset": {
+            "type": "integer",
+            "description": "Optional 0-based document index offset for paging through large catalogs."
+          },
+          "limit": {
+            "type": "integer",
+            "description": "Optional max number of documents to return starting at offset."
           }
         },
         "required": [
@@ -85,13 +97,21 @@
     },
     {
       "name": "read_text_file",
-      "description": "Read a document's text. Use the EXACT path shown by list_directory. A file can be long; pass head=N or tail=N to read only the first/last N lines instead of the whole file. Output is capped; if cut it ends with a visible \"[TRUNCATED: showed X of Y chars ...]\" marker meaning the rest was NOT shown.",
+      "description": "Read a document's text with line numbers. Use the EXACT path shown by list_directory. A file can be long; pass start_line and end_line (1-based) to read any specific section or deep page (e.g. start_line=1500, end_line=1620), or head=N / tail=N for the first/last N lines. Output is capped; if cut it ends with a visible \"[TRUNCATED ...]\" marker showing the next start_line/end_line to continue.",
       "parameters": {
         "type": "object",
         "properties": {
           "path": {
             "type": "string",
             "description": "Path to the file, relative to the documents folder, e.g. \"manual.md\"."
+          },
+          "start_line": {
+            "type": "integer",
+            "description": "Optional 1-based starting line number to read from (use with end_line to jump directly to a section or appendix)."
+          },
+          "end_line": {
+            "type": "integer",
+            "description": "Optional 1-based ending line number (inclusive). Defaults to ~200 lines after start_line."
           },
           "head": {
             "type": "integer",

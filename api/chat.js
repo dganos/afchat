@@ -5,11 +5,27 @@ const os = require('os')
 const crypto = require('crypto')
 const { createLearning } = require('./learning')
 const { pipeDataStreamToResponse, formatDataStreamPart } = require('ai')
-const mammoth = require('mammoth')
-const { PDFParse } = require('pdf-parse')
 
 const { availableMemory } = require('./available-memory')
 const { loadPackage, ggufTotalSize } = require('./agent-package')
+const {
+  walkDir,
+  safePath: safePathWithin,
+  createDocCache,
+  corpusCatalog,
+  readTextRange,
+  grepCorpus: grepCorpusImpl,
+  isEmbeddingsDisabled,
+  corpusFingerprint,
+  collectBlocks,
+  cachePathsFor,
+  normalizeIntoFloat32,
+  normalizeVector,
+  writeBinaryVecCacheAtomic,
+  readBinaryVecCache,
+  dotTopK,
+  formatBlockDisp,
+} = require('./retrieval')
 
 // The app talks ONLY to its own bundled llama-server instances, which the
 // launcher (main.js / start-server.js) starts on private localhost ports:
@@ -107,209 +123,22 @@ async function reprimeSystemPrompt() {
   } catch (e) { console.warn('[api] re-prime failed (next message will prefill):', e.message) }
 }
 
-// ── Tools ────────────────────────────────────────────────────────────────────
+// ── Tools & Retrieval ────────────────────────────────────────────────────────
 
-// Helper: recursive directory walk, returns relative file paths
-function walkDir(dir, base = '') {
-  const entries = fs.readdirSync(dir, { withFileTypes: true })
-  return entries.flatMap(e => {
-    const rel = base ? `${base}/${e.name}` : e.name
-    return e.isDirectory()
-      ? walkDir(path.join(dir, e.name), rel)
-      : [rel]
-  })
-}
+const docCache = createDocCache()
+const safePath = (filepath) => safePathWithin(DOCS_PATH, filepath)
 
-// Helper: validate path stays within DOCS_PATH (security)
-function safePath(filepath) {
-  const resolved = path.resolve(DOCS_PATH, filepath)
-  if (!resolved.startsWith(path.resolve(DOCS_PATH))) {
-    throw new Error('Access denied: path outside documents directory')
-  }
-  return resolved
-}
-
-// Helper: extract plain text from any supported file type. Reading PDFs/DOCX
-// as utf-8 produces binary garbage, which then leaks into the model context.
-async function extractText(fullPath) {
-  const ext = path.extname(fullPath).toLowerCase()
-  if (ext === '.pdf') {
-    const buf = fs.readFileSync(fullPath)
-    const parser = new PDFParse({ data: buf })
-    const data = await parser.getText()
-    return data.text
-  }
-  if (ext === '.docx') {
-    const result = await mammoth.extractRawText({ path: fullPath })
-    return result.value
-  }
-  if (ext === '.doc') {
-    // Legacy binary Word — mammoth handles only .docx; reading .doc as utf-8
-    // injects binary garbage into the blocks/catalog/grep. Skip it loudly.
-    throw new Error(`legacy .doc is not supported — save "${path.basename(fullPath)}" as .docx or PDF`)
-  }
-  return fs.readFileSync(fullPath, 'utf-8')
-}
-
-// Tool IMPLEMENTATIONS only — the model-facing CONTRACTS (descriptions + JSON
-// schemas) live in the agent package and are bound to these by name below. Param
-// names match the package's canonical schema (path / head / tail / pattern /
-// context), so the lab (MCP) and Aristo present the model identical tools.
-
-// search_content: a content/grep search mirroring afchat_lab's _grep_corpus —
-// case-insensitive substring; "A OR B" matches a line containing either; context=N
-// returns the N lines AFTER each match; sandboxed to DOCS_PATH.
-// When context is OMITTED each match is expanded to its whole enclosing
-// STRUCTURE — the entire markdown table or paragraph plus the nearest section
-// heading — because facts often sit in table rows that don't repeat the matched
-// header/label keyword; overlapping matches collapse into one block. An explicit
-// context=0 is honored (compact listing, e.g. a "## " heading catalog).
-// Strip bidi/zero-width marks (LRM/RLM, embeddings, isolates, ZWSP/ZWNJ/ZWJ, BOM) so a
-// Hebrew↔Latin boundary can't silently break a literal substring match.
-const stripMarks = s => s.replace(/[\u200b-\u200f\u202a-\u202e\u2066-\u2069\ufeff]/g, '')
-
-
-// The line indices of the structural block enclosing match line i — MUST mirror
-// afchat_lab's _block_indices exactly (SAME AGENT rule). Table line → the whole
-// contiguous table; otherwise the enclosing paragraph (contiguous non-blank
-// lines). The nearest preceding heading (≤60 lines back) is prepended as a
-// breadcrumb. Blocks longer than cap are windowed around the match; a table
-// always keeps its 2 header lines.
-const HEADING_RE = /^#{1,6}\s/
-const rangeIdx = (s, e) => Array.from({ length: e - s + 1 }, (_, k) => s + k)
-function blockIndices(lines, i, cap = 40) {
-  let idx
-  if (lines[i].trimStart().startsWith('|')) {
-    let s = i
-    while (s > 0 && lines[s - 1].trimStart().startsWith('|')) s--
-    let e = i
-    while (e + 1 < lines.length && lines[e + 1].trimStart().startsWith('|')) e++
-    idx = rangeIdx(s, e)
-    if (idx.length > cap) {
-      const ws = Math.max(s + 2, i - 3)
-      idx = [s, s + 1, ...rangeIdx(ws, Math.min(e, ws + cap - 3))]
-    }
-  } else {
-    let s = i
-    while (s > 0 && lines[s - 1].trim()) s--
-    let e = i
-    while (e + 1 < lines.length && lines[e + 1].trim()) e++
-    if (e - s + 1 > cap) {
-      s = Math.max(s, i - (cap >> 1))
-      e = Math.min(e, s + cap - 1)
-    }
-    idx = rangeIdx(s, e)
-  }
-  for (let j = idx[0] - 1; j >= Math.max(0, idx[0] - 60); j--) {
-    if (HEADING_RE.test(lines[j].trimStart())) { idx.unshift(j); break }
-  }
-  return idx
-}
-
-// One catalog line per document: filename — title: first section headings.
-// This is what list_directory returns to the model: a bare file listing forces
-// blind document selection by NAME alone; the catalog shows each document's `# `
-// title and its first 6 `## ` headings so selection becomes reading, not
-// guessing. Capped per line (long/garbled headings exist) so a large corpus
-// stays under the tool-result char cap. MUST mirror afchat_lab's
-// _corpus_catalog exactly (SAME AGENT rule).
-async function corpusCatalog(baseDir) {
-  const lines = []
-  for (const rel of walkDir(baseDir).sort()) {
-    let doc
-    try { doc = (await extractText(path.join(baseDir, rel))).split('\n') } catch { lines.push(rel); continue }
-    let title = ''
-    const secs = []
-    for (const l of doc) {
-      const ls = l.trimStart()
-      if (!title && ls.startsWith('# ')) title = ls.slice(2).trim().split(/\s+/).join(' ')
-      else if (ls.startsWith('## ')) secs.push(ls.slice(3).trim().split(/\s+/).join(' '))
-    }
-    let line = rel + (title ? ' — ' + title.slice(0, 80) : '')
-    if (secs.length) {
-      let shown = secs.slice(0, 6).join('; ')
-      if (shown.length > 180) shown = shown.slice(0, 180) + '…'
-      line += ': ' + shown
-      if (secs.length > 6) line += ` (+${secs.length - 6} more)`
-    }
-    lines.push(line)
-  }
-  return lines.join('\n')
-}
-
-// Reorder matched blocks by BM25 relevance to the query terms — MUST mirror
-// afchat_lab's _rank_blocks exactly (SAME AGENT rule). The old order was
-// match-count-per-FILE then line order within a file, so a chatty file's
-// incidental hits outranked the dense answer block, and a scoped single-file
-// search emitted blocks in line order (often past the result budget). BM25
-// scores each BLOCK: it wins by holding more of the query's DISTINCT and RARER
-// terms (idf), with only mild length normalization (b=0.25) so answer-rich
-// tables aren't penalized for length. Determinism: tf is the non-overlapping
-// substring count on the block's mark-stripped, lowercased CONTENT (never the
-// "file:line:" prefixes); the score loop iterates `terms` in order so float
-// accumulation matches Python; the score is rounded with floor(x*1e6+0.5)/1e6
-// (identical in both languages, coarse enough to erase libm last-ULP diffs),
-// then ties break by distinct-term coverage, then original position.
-function rankBlocks(blocks, terms, k1 = 1.2, b = 0.25) {
-  const n = blocks.length
-  const lens = [], tfs = []
-  for (const blk of blocks) {
-    const r = stripMarks(blk.raw.toLowerCase())
-    const t = r.trim()
-    lens.push(Math.max(1, t ? t.split(/\s+/).length : 0))
-    const tf = {}
-    for (const term of terms) {
-      const c = r.split(term).length - 1
-      if (c) tf[term] = c
-    }
-    tfs.push(tf)
-  }
-  const avg = lens.reduce((a, x) => a + x, 0) / n
-  const df = {}
-  for (const term of terms) df[term] = tfs.reduce((a, tf) => a + (tf[term] ? 1 : 0), 0)
-  const scores = []
-  for (let i = 0; i < n; i++) {
-    let s = 0
-    for (const term of terms) {
-      const c = tfs[i][term] || 0
-      if (!c) continue
-      const idf = Math.log(1 + (n - df[term] + 0.5) / (df[term] + 0.5))
-      s += idf * (c * (k1 + 1)) / (c + k1 * (1 - b + b * lens[i] / avg))
-    }
-    scores.push(s)
-  }
-  const r6 = x => Math.floor(x * 1e6 + 0.5) / 1e6
-  const idxs = blocks.map((_, i) => i)
-  idxs.sort((a, bb) => {
-    const d = r6(scores[bb]) - r6(scores[a])
-    if (d) return d
-    const cov = Object.keys(tfs[bb]).length - Object.keys(tfs[a]).length
-    if (cov) return cov
-    return a - bb
-  })
-  return idxs.map(i => blocks[i])
-}
-
-// ── Semantic retrieval (local embeddings) ─────────────────────────────────────
-// Lexical substring search can't bridge a cross-language wording gap: the answer
-// may be written in Latin ("...ACCUMULATOR...2800 PSI") while the question asks in
-// Hebrew ("מצבר"), so grep returns the wrong-but-matching block and the fact is
-// never seen. A local embedding model (bge-m3 via the bundled llama-server — open,
-// on-device) maps meaning to vectors so the answer block ranks near the QUESTION
-// regardless of language, with NO hand-built vocabulary. Complements grep: grep
-// stays primary (exact for numbers/codes), embeddings rescue term-mismatch cases
-// as a labelled supplement.
-// The model id + knobs come from the agent package's `embed_model` block.
+// ── Semantic retrieval (local embeddings, binary Float32 cache) ──────────────
 const EMBED_CFG = AGENT?.embed_model || {}
 const EMBED_MODEL = EMBED_CFG.id || 'bge-m3'
-const EMBED_MAX_CHARS = EMBED_CFG.max_input_chars || 1600  // cap per input: bge-m3 token limit; a huge table 400s
+const EMBED_MAX_CHARS = EMBED_CFG.max_input_chars || 1600  // cap per input: bge-m3 token limit
 const SEM_TOPK = EMBED_CFG.top_k || 3
 const SEM_MIN_COS = 0.45
-// Ambient question for the CURRENT turn (set by streamChatResponse). The model
-// calls search_content with a short pattern; the supplement ranks against this
-// full question (short patterns embed too noisily to rank reliably).
+const RESULT_CAP = AGENT?.runtime?.max_tool_result_chars || 8000
+
+// Kept for backward compatibility; streamChatResponse passes request-scoped question ctx.
 let currentQuestion = ''
-const qvCache = new Map()           // question -> embedding
+const qvCache = new Map() // question -> Float32Array (normalized)
 
 async function embed(texts) {
   const capped = texts.map(t => ((t.length > EMBED_MAX_CHARS ? t.slice(0, EMBED_MAX_CHARS) : t) || ' '))
@@ -327,133 +156,94 @@ async function embed(texts) {
   return out
 }
 
-// Segment a document into structural blocks: {line (1-based start), raw}. Same
-// structure notion as blockIndices but applied EXHAUSTIVELY (non-overlapping),
-// with the nearest preceding heading (<=60 lines) prepended as a breadcrumb.
-// MUST mirror afchat_lab's _chunk_doc.
-function chunkDoc(lines) {
-  const blocks = []
-  let i = 0, n = lines.length
-  while (i < n) {
-    if (!lines[i].trim()) { i++; continue }
-    const s = i
-    if (lines[i].trimStart().startsWith('|')) {
-      while (i + 1 < n && lines[i + 1].trimStart().startsWith('|')) i++
-    } else {
-      while (i + 1 < n && lines[i + 1].trim()) i++
-    }
-    const e = i
-    let head = null
-    for (let j = s - 1; j >= Math.max(0, s - 60); j--) {
-      if (HEADING_RE.test(lines[j].trimStart())) { head = lines[j]; break }
-    }
-    const raw = (head !== null ? [head] : []).concat(lines.slice(s, e + 1)).join('\n')
-    blocks.push({ line: s + 1, raw })
-    i = e + 1
-  }
-  return blocks
-}
-
-// ── Managed embedding index ───────────────────────────────────────────────────
-// ONE vector set: raw block text → the agentic semantic supplement (mirrors the
-// lab's _build_block_index). The classic-RAG mode and its enriched index were
-// removed from the app (the lab keeps its own RAG benchmark).
-// Lifecycle (fixes the old stale-until-restart + silent-blocking-rebuild behavior):
-//   - a cheap FINGERPRINT (name/size/mtime of every doc) detects corpus changes;
-//     the in-memory index invalidates the moment it mismatches.
-//   - reads (the supplement) only LOAD a valid disk cache — they NEVER embed;
-//     if the cache is stale the caller degrades and the UI shows "build needed".
-//   - POST /embeddings/build runs the one embedding job, with progress, and is
-//     the ONLY place vectors are computed.
-function corpusFingerprint(baseDir) {
-  const parts = walkDir(baseDir).sort().map(rel => {
-    try { const st = fs.statSync(path.join(baseDir, rel)); return `${rel}\x01${st.size}\x01${st.mtimeMs}` }
-    catch { return rel }
-  })
-  return crypto.createHash('sha1').update(parts.join('\x00'), 'utf-8').digest('hex')
-}
-
-async function collectBlocks(baseDir) {
-  // Chunk the whole corpus (no embedding). Returns blocks + content signature.
-  const rawBlocks = []
-  for (const rel of walkDir(baseDir).sort()) {
-    let lines
-    try { lines = (await extractText(path.join(baseDir, rel))).split('\n') } catch { continue }
-    for (const { line, raw } of chunkDoc(lines)) {
-      const disp = raw.split('\n').map((t, off) => `${rel}:${line + off}: ${t}`).join('\n')
-      rawBlocks.push({ file: rel, line, disp, raw })
-    }
-  }
-  const sig = crypto.createHash('sha1')
-    .update(EMBED_MODEL + '\x00' + rawBlocks.map(b => b.raw).join('\x00'), 'utf-8').digest('hex')
-  return { rawBlocks, sig }
-}
-
-const cacheFileFor = (baseDir) => path.join(
-  baseDir, '..', `.embed_cache_${path.basename(baseDir)}_${EMBED_MODEL.replace(/:/g, '_')}.json`)
-// The removed RAG mode left behind its enriched-vector cache — drop it on sight
-// so it doesn't linger on devices that built it.
-const staleRagCacheFor = (baseDir) => path.join(
-  baseDir, '..', `.embed_cache_rag_${path.basename(baseDir)}_${EMBED_MODEL.replace(/:/g, '_')}.json`)
-
-// In-memory: { fingerprint, blocks (with .vec attached) } or null.
+// In-memory: { fingerprint, blocks, dim, vecs (Float32Array) } or null.
 let memIndex = null
-// Build-job state, surfaced via GET /embeddings/status.
-const embedState = { status: 'unknown', done: 0, total: 0, error: null, builtAt: null }
-
-function readVecCache(file, sig) {
-  try {
-    const c = JSON.parse(fs.readFileSync(file, 'utf-8'))
-    if (c.sig === sig) return c.vecs
-  } catch { /* absent/corrupt */ }
-  return null
+const embedState = {
+  status: isEmbeddingsDisabled() ? 'disabled' : 'unknown',
+  done: 0,
+  total: 0,
+  error: null,
+  builtAt: null,
 }
 
 // Load-only: returns the up-to-date index or null (NEVER embeds). Marks status.
 async function loadIndexes(baseDir) {
+  if (isEmbeddingsDisabled()) {
+    embedState.status = 'disabled'
+    return null
+  }
   const fp = corpusFingerprint(baseDir)
-  if (memIndex && memIndex.fingerprint === fp) return memIndex.blocks
-  const { rawBlocks, sig } = await collectBlocks(baseDir)
-  const vecs = readVecCache(cacheFileFor(baseDir), sig)
-  if (!vecs) {
+  if (memIndex && memIndex.fingerprint === fp) return memIndex
+  const { rawBlocks, sig } = await collectBlocks(baseDir, EMBED_MODEL, docCache)
+  const paths = cachePathsFor(baseDir, EMBED_MODEL)
+  const loaded = readBinaryVecCache(paths.metaFile, paths.binFile, {
+    model: EMBED_MODEL,
+    sig,
+    expectedCount: rawBlocks.length,
+  })
+  if (!loaded) {
     if (embedState.status !== 'building') embedState.status = 'stale'
     return null
   }
-  rawBlocks.forEach((b, k) => { b.vec = vecs[k] })
-  memIndex = { fingerprint: fp, blocks: rawBlocks }
-  if (embedState.status !== 'building') { embedState.status = 'fresh'; embedState.total = rawBlocks.length }
-  return rawBlocks
+  memIndex = { fingerprint: fp, blocks: rawBlocks, dim: loaded.dim, vecs: loaded.vecs }
+  if (embedState.status !== 'building') {
+    embedState.status = 'fresh'
+    embedState.total = rawBlocks.length
+  }
+  return memIndex
 }
 
-// The one place embeddings are computed. Single-flight; progress in embedState.
+// Single-flight embedding build with atomic binary Float32Array cache write.
 let buildInFlight = null
 async function buildEmbeddings(baseDir) {
+  if (isEmbeddingsDisabled()) {
+    embedState.status = 'disabled'
+    embedState.error = null
+    return
+  }
   if (buildInFlight) return buildInFlight
   buildInFlight = (async () => {
     embedState.status = 'building'; embedState.error = null; embedState.done = 0
     try {
       const fp = corpusFingerprint(baseDir)
-      const { rawBlocks, sig } = await collectBlocks(baseDir)
+      const { rawBlocks, sig } = await collectBlocks(baseDir, EMBED_MODEL, docCache)
       embedState.total = rawBlocks.length
-      const embedWithProgress = async (texts) => {
-        const out = []
-        for (let k = 0; k < texts.length; k += 32) {
-          out.push(...await embed(texts.slice(k, k + 32)))
-          embedState.done = Math.min(embedState.total, embedState.done + Math.min(32, texts.length - k))
+      const paths = cachePathsFor(baseDir, EMBED_MODEL)
+      let loaded = readBinaryVecCache(paths.metaFile, paths.binFile, {
+        model: EMBED_MODEL,
+        sig,
+        expectedCount: rawBlocks.length,
+      })
+      let dim, vecsFlat
+      if (loaded) {
+        embedState.done = rawBlocks.length
+        dim = loaded.dim
+        vecsFlat = loaded.vecs
+      } else {
+        const rawVecs = []
+        for (let k = 0; k < rawBlocks.length; k += 32) {
+          const batchTexts = rawBlocks.slice(k, k + 32).map(b => b.raw)
+          rawVecs.push(...await embed(batchTexts))
+          embedState.done = Math.min(embedState.total, k + batchTexts.length)
         }
-        return out
+        if (!rawVecs.length || rawVecs.length !== rawBlocks.length || !rawVecs[0]?.length) {
+          throw new Error(`Unexpected embedding count/dim: got ${rawVecs.length} for ${rawBlocks.length} blocks`)
+        }
+        dim = rawVecs[0].length
+        vecsFlat = normalizeIntoFloat32(rawVecs, rawBlocks.length, dim)
+        writeBinaryVecCacheAtomic(paths.metaFile, paths.binFile, {
+          model: EMBED_MODEL,
+          sig,
+          dim,
+          count: rawBlocks.length,
+          flat: vecsFlat,
+        })
       }
-      let vecs = readVecCache(cacheFileFor(baseDir), sig)
-      if (vecs) embedState.done += rawBlocks.length
-      else {
-        vecs = await embedWithProgress(rawBlocks.map(b => b.raw))
-        fs.writeFileSync(cacheFileFor(baseDir), JSON.stringify({ sig, vecs }))
-      }
-      try { fs.rmSync(staleRagCacheFor(baseDir), { force: true }) } catch { /* best-effort */ }
-      rawBlocks.forEach((b, k) => { b.vec = vecs[k] })
-      memIndex = { fingerprint: fp, blocks: rawBlocks }
+      try { fs.rmSync(paths.staleRagFile, { force: true }) } catch { /* best-effort */ }
+      try { fs.rmSync(paths.legacyJsonFile, { force: true }) } catch { /* best-effort */ }
+      memIndex = { fingerprint: fp, blocks: rawBlocks, dim, vecs: vecsFlat }
       embedState.status = 'fresh'; embedState.builtAt = new Date().toISOString()
-      console.log(`[api] embeddings built: ${rawBlocks.length} blocks`)
+      console.log(`[api] embeddings built: ${rawBlocks.length} blocks (${dim}d Float32 binary cache)`)
     } catch (e) {
       embedState.status = 'error'; embedState.error = e.message
       console.error('[api] embeddings build failed:', e.message)
@@ -464,245 +254,86 @@ async function buildEmbeddings(baseDir) {
   return buildInFlight
 }
 
-function cosine(a, b) {
-  let dot = 0, na = 0, nb = 0
-  for (let i = 0; i < a.length; i++) { dot += a[i] * b[i]; na += a[i] * a[i]; nb += b[i] * b[i] }
-  return (na && nb) ? dot / (Math.sqrt(na) * Math.sqrt(nb)) : 0
-}
-
-// Top semantic passages for the question, as a labelled supplement (or ''). Ranks
-// the pre-embedded corpus blocks by cosine to the QUESTION, restricted to scopeRels
-// when the search was path-scoped. MUST mirror afchat_lab's _semantic_supplement.
 async function semanticSupplement(baseDir, question, scopeRels) {
-  if (!question) return ''
-  let index, qv
+  if (!question || isEmbeddingsDisabled()) return ''
+  let index, qvNorm
   try {
-    index = await loadIndexes(baseDir)   // load-only: stale/absent → null, never embeds here
-    if (!index) return ''                // degrade to lexical; UI surfaces "build embeddings"
-    qv = qvCache.get(question)
-    if (!qv) { qv = (await embed([question]))[0]; qvCache.set(question, qv) }
-  } catch { return '' }  // embeddings unavailable → lexical only
-  const r6 = x => Math.floor(x * 1e6 + 0.5) / 1e6
-  const cand = index.filter(b => !scopeRels || scopeRels.has(b.file))
-  const scored = cand.map((b, i) => ({ s: r6(cosine(qv, b.vec)), i, b }))
-    .sort((x, y) => (y.s - x.s) || (x.i - y.i))
-  const picks = scored.slice(0, SEM_TOPK).filter(x => x.s >= SEM_MIN_COS)
+    index = await loadIndexes(baseDir)
+    if (!index) return ''
+    qvNorm = qvCache.get(question)
+    if (!qvNorm) {
+      const rawQv = (await embed([question]))[0]
+      if (!rawQv || rawQv.length !== index.dim) return ''
+      qvNorm = normalizeVector(rawQv)
+      if (qvCache.size >= 64) qvCache.delete(qvCache.keys().next().value)
+      qvCache.set(question, qvNorm)
+    }
+  } catch { return '' }
+  const picks = dotTopK(index.vecs, index.dim, index.blocks, qvNorm, scopeRels, SEM_TOPK, SEM_MIN_COS)
   if (!picks.length) return ''
-  const body = picks.map(x => x.b.disp).join('\n\n')
+  const body = picks.map(x => formatBlockDisp(x.blk)).join('\n\n')
   return '\n\n[Related passages by MEANING (semantic search on the question — the ' +
     'wording may differ from your search terms; verify the value before using):]\n\n' + body
 }
 
-async function grepCorpus({ pattern, path: scope, context }) {
-  const smart = context == null
-  let ctx = smart ? 0 : Math.max(0, Math.min(parseInt(context, 10) || 0, 60))
-  // `pattern` may be a single term, a LIST of terms, or (fallback) a string "A OR B".
-  // A line matches if it contains ANY term.
-  const raw = Array.isArray(pattern) ? pattern : String(pattern ?? '').split(/\s+OR\s+/)
-  const terms = raw.map(t => stripMarks(String(t).trim().toLowerCase())).filter(Boolean)
-  if (!terms.length) return { error: "search_content needs a non-empty 'pattern'." }
-  const LINE_CAP = 300, MAX_MATCHES = 40
-  const BAD_PATH_HINT = "Omit 'path' to search ALL documents, or pass exact filename(s) shown by list_directory."
-
-  let files
-  if (!scope) {
-    files = walkDir(DOCS_PATH)
-  } else {
-    files = []
-    for (const s of (Array.isArray(scope) ? scope : [scope])) {
-      if (!s) continue
-      // A glob or unknown path must FAIL LOUDLY: a silent empty scan reads
-      // exactly like "the fact is not in the documents" (mirrors _scan_roots).
-      if (/[*?]/.test(String(s))) return { error: `path '${s}' is a glob, not a filename. ${BAD_PATH_HINT}` }
-      let full
-      try { full = safePath(s) } catch { return { error: `path not within the corpus: ${s}` } }
-      if (!fs.existsSync(full)) return { error: `path '${s}' does not match any document. ${BAD_PATH_HINT}` }
-      if (fs.statSync(full).isDirectory()) {
-        files.push(...walkDir(full).map(f => path.relative(DOCS_PATH, path.join(full, f))))
-      } else {
-        files.push(path.relative(DOCS_PATH, full))
-      }
-    }
-    files = [...new Set(files)]
-  }
-
-  // Breadth × depth budget (mirrors _grep_corpus): a WIDE search (>3 files) is a
-  // locator — at most 3 blocks per file, files ordered by match count instead of
-  // alphabetically, explicit context clamped. Deep reading requires a narrow path.
-  const wide = files.length > 3
-  // The "## " table-of-contents idiom is exempt from wide budgeting: heading
-  // lines are one-liners, and a capped catalog defeats its whole purpose.
-  const toc = terms.every(t => /^#+$/.test(t))
-  const perFileCap = (wide && !toc) ? 3 : MAX_MATCHES
-  // A wide result must FIT the tool-result cap as whole blocks: 12 blocks of the
-  // best-matching files beat 40 blocks chopped mid-block at the char cap.
-  const maxBlocks = (wide && !toc) ? 12 : MAX_MATCHES
-  if (wide && !toc) ctx = Math.min(ctx, 10)
-
-  const clip = s => { s = s.trim(); return s.length <= LINE_CAP ? s : s.slice(0, LINE_CAP) + '…' }
-  const sep = (smart || ctx) ? '\n\n' : '\n'
-
-  const scan = async (active) => {
-    const perFile = []  // [matchCount, blocks[]] per file
-    for (const file of files) {
-      let content
-      try { content = await extractText(path.join(DOCS_PATH, file)) } catch { continue }
-      const lines = content.split('\n')
-      const fblocks = []
-      let extra = 0     // matching lines beyond this file's block budget
-      let lastEnd = -1  // last line already emitted for this file (smart mode dedupe)
-      for (let i = 0; i < lines.length; i++) {
-        const low = stripMarks(lines[i].toLowerCase())
-        if (!active.some(t => low.includes(t))) continue
-        if (smart && i <= lastEnd) continue             // already inside the previous block
-        if (fblocks.length >= perFileCap) { extra++; continue }
-        let idx
-        if (smart) {
-          idx = blockIndices(lines, i)
-          lastEnd = idx[idx.length - 1]
-        } else {
-          idx = rangeIdx(i, Math.min(lines.length - 1, i + ctx))
-        }
-        fblocks.push({
-          disp: idx.map(j => `${file}:${j + 1}: ${clip(lines[j])}`).join('\n'),
-          raw: idx.map(j => lines[j]).join('\n'),
-        })
-      }
-      if (!fblocks.length) continue
-      if (extra) fblocks[fblocks.length - 1].disp += `\n[+${extra} more matching lines in ${file} — search with path="${file}" to see them]`
-      perFile.push([fblocks.length + extra, fblocks])
-    }
-    return perFile
-  }
-
-  let note = ''
-  let active = terms
-  let perFile = await scan(terms)
-  if (!perFile.length && terms.some(t => t.includes(' '))) {
-    // A multi-word phrase almost never matches as a literal substring (models
-    // search whole sentences); relax to individual words rather than return a
-    // false "not in the documents".
-    const words = [...new Set(terms.flatMap(t => t.split(/\s+/)).filter(w => w.length >= 2))]
-    if (words.length) {
-      perFile = await scan(words)
-      active = words
-      note = '[no lines matched the exact phrase; showing lines matching its individual words instead]\n\n'
-    }
-  }
-  if (!perFile.length) return { text: `No lines containing ${terms.map(t => `"${t}"`).join(' / ')} were found in the documents.` }
-  // Order blocks by BM25 relevance to the query terms, but ONLY for a WIDE
-  // (locator) search — there it replaces the crude match-count-per-file order
-  // (a chatty file's incidental hits outranking the one dense answer block).
-  // A SCOPED search means the model already narrowed to a file: its natural line
-  // order preserves structural context (a table read top-to-bottom, thresholds
-  // in sequence) that reranking would scramble — so scoped searches keep the old
-  // order. The "## " table-of-contents idiom always keeps document order.
-  let blocks
-  if (wide && !toc && perFile.reduce((a, [, fb]) => a + fb.length, 0) > 1) {
-    blocks = rankBlocks(perFile.flatMap(([, fb]) => fb), active)
-  } else {
-    perFile.sort((a, b) => b[0] - a[0])  // most-matching files first, never alphabetical
-    blocks = perFile.flatMap(([, fb]) => fb)
-  }
-  // Emit whole blocks up to a LINE budget (fits the tool-result char cap), so a
-  // too-broad search ends with an explicit "+N more" instead of a mid-block chop
-  // that silently hides every later match.
-  const out = []
-  let used = 0
-  for (const b of blocks) {
-    const nLines = b.disp.split('\n').length
-    if (out.length && (used + nLines > 110 || out.length >= maxBlocks)) break
-    out.push(b.disp)
-    used += nLines
-  }
-  let text = note + out.join(sep)
-  if (out.length < blocks.length) {
-    text += `\n\n[showing ${out.length} of ${blocks.length} matches; refine the pattern or narrow with 'path' to see the rest]`
-  }
-  return { text }
-}
-
 const TOOL_IMPLS = {
-  list_directory: async ({ path: dir }) => {
+  list_directory: async ({ path: dir, filter, offset, limit } = {}) => {
     try {
-      // Models pass ".", "./docs", or other guesses; a listing error makes them
-      // conclude "there are no documents". Any path that doesn't resolve to a real
-      // directory under the corpus falls back to the corpus root (mirrors the lab).
       let target = DOCS_PATH
       if (dir && dir !== '.' && dir !== './') {
         try {
           const p = safePath(dir)
           if (fs.existsSync(p) && fs.statSync(p).isDirectory()) target = p
-        } catch { /* outside the corpus → corpus root */ }
+        } catch { /* outside the corpus -> corpus root */ }
       }
-      // The corpus CATALOG (title + main headings per file) — mirrors the lab.
-      return { text: await corpusCatalog(target) }
+      return {
+        text: await corpusCatalog(target, { filter, offset, limit, maxChars: RESULT_CAP - 300 }, docCache),
+      }
     } catch (err) { return { error: err.message } }
   },
 
-  read_text_file: async ({ path: filepath, head, tail }) => {
+  read_text_file: async ({ path: filepath, head, tail, start_line, end_line } = {}) => {
     try {
-      const fullPath = safePath(filepath)
-      if (!fs.existsSync(fullPath)) return { error: `File not found: ${filepath}` }
-      let content = await extractText(fullPath)
-      const totalLength = content.length
-      if (head) content = content.split('\n').slice(0, head).join('\n')
-      else if (tail) content = content.split('\n').slice(-tail).join('\n')
-      const cap = AGENT?.runtime?.max_tool_result_chars || 8000
-      if (content.length > cap) {
-        return {
-          filepath,
-          content: content.slice(0, cap) +
-            `\n\n[TRUNCATED: showed the first ${cap} of ${totalLength} characters; the rest was NOT shown. Use search_content with a keyword to locate the passage.]`,
-          truncated: true, totalLength,
-        }
-      }
-      return { filepath, content, truncated: false, totalLength }
+      return await readTextRange(DOCS_PATH, { path: filepath, head, tail, start_line, end_line }, RESULT_CAP, docCache)
     } catch (err) { return { error: err.message } }
   },
 
-  // Lexical grep, then append semantic passages for the ambient QUESTION — rescues
-  // cross-language wording gaps grep can't bridge (mirrors the lab's _dispatch_tool).
-  // Scoped to the same path if the search was path-scoped. Best-effort: any failure
-  // leaves the lexical result untouched.
-  search_content: async (args) => {
-    const res = await grepCorpus(args)
-    if (!currentQuestion) return res
-    try {
-      let scope = null
-      if (args && args.path) {
-        scope = new Set()
-        for (const s of (Array.isArray(args.path) ? args.path : [args.path])) {
-          if (!s || /[*?]/.test(String(s))) continue
-          let full
-          try { full = safePath(s) } catch { continue }
-          if (!fs.existsSync(full)) continue
-          if (fs.statSync(full).isDirectory()) {
-            for (const f of walkDir(full)) scope.add(path.relative(DOCS_PATH, path.join(full, f)))
-          } else {
-            scope.add(path.relative(DOCS_PATH, full))
+  search_content: async (args, ctx) => {
+    const q = ctx?.question || currentQuestion
+    const rawPat = Array.isArray(args?.pattern) ? args.pattern : [args?.pattern]
+    const isToc = rawPat.length > 0 && rawPat.every(p => /^#+\s*$/.test(String(p || '').trim()))
+    let sup = ''
+    if (q && !isToc && !isEmbeddingsDisabled()) {
+      try {
+        let scope = null
+        if (args && args.path) {
+          scope = new Set()
+          for (const s of (Array.isArray(args.path) ? args.path : [args.path])) {
+            if (!s || /[*?]/.test(String(s))) continue
+            let full
+            try { full = safePath(s) } catch { continue }
+            if (!fs.existsSync(full)) continue
+            if (fs.statSync(full).isDirectory()) {
+              for (const f of walkDir(full)) scope.add(path.relative(DOCS_PATH, path.join(full, f)))
+            } else {
+              scope.add(path.relative(DOCS_PATH, full))
+            }
           }
         }
-      }
-      const sup = await semanticSupplement(DOCS_PATH, currentQuestion, scope)
-      if (sup && res && typeof res === 'object') {
-        if (typeof res.text === 'string') res.text += sup
-        else if (typeof res.error === 'string') return { text: (res.error + sup) }
-      }
-    } catch { /* leave lexical result as-is */ }
+        sup = await semanticSupplement(DOCS_PATH, q, scope)
+      } catch { sup = '' }
+    }
+
+    const charBudget = sup ? Math.max(2000, RESULT_CAP - sup.length - 120) : (RESULT_CAP - 120)
+    const res = await grepCorpusImpl(DOCS_PATH, args, { charBudget }, docCache)
+    if (sup && res && typeof res === 'object') {
+      if (typeof res.text === 'string') res.text += sup
+      else if (typeof res.error === 'string') return { text: (res.error + sup) }
+    }
     return res
   },
 }
 
-// Build the AI SDK tool set from the PACKAGE's contracts (description + JSON schema),
-// binding each to its implementation by name. The descriptions/schemas come from the
-// package — this file holds none of them.
-// Hard cap on ANY tool result's text payload. read_text_file caps itself, but
-// search_content (grepCorpus) could return up to ~40 matches × ~60 context lines
-// and blow the entire context window in a single step (observed: one result
-// pushed the prompt to ~32k tokens, truncating the model's answer to nothing).
-// This is the single choke point so no tool can starve the model of room.
-const RESULT_CAP = AGENT?.runtime?.max_tool_result_chars || 8000
 function capToolResult(result) {
   if (result == null || typeof result !== 'object') return result
   for (const key of ['text', 'content']) {
@@ -719,9 +350,7 @@ if (missing.length) console.warn(`[api] agent package tools with no implementati
 
 // ── Auto Pre-Search ──────────────────────────────────────────────────────────
 
-// Extract keywords from a user message and search documents automatically
 async function autoSearch(userMessage) {
-  // Remove common stop words, keep meaningful terms
   const stopWords = new Set(['the', 'a', 'an', 'is', 'are', 'was', 'were', 'what', 'which', 'who', 'how', 'when', 'where', 'why', 'do', 'does', 'did', 'can', 'could', 'will', 'would', 'should', 'in', 'on', 'at', 'to', 'for', 'of', 'with', 'by', 'from', 'and', 'or', 'not', 'no', 'my', 'your', 'i', 'me', 'it', 'this', 'that', 'all', 'any', 'about', 'tell', 'give', 'show', 'find', 'get', 'please', 'allowed', 'there'])
   const words = userMessage.toLowerCase().replace(/[^\w\s]/g, '').split(/\s+/).filter(w => w.length > 2 && !stopWords.has(w))
 
@@ -731,8 +360,9 @@ async function autoSearch(userMessage) {
   const files = walkDir(DOCS_PATH)
   for (const file of files) {
     const fullPath = path.join(DOCS_PATH, file)
-    const content = await extractText(fullPath)
-    const lines = content.split('\n')
+    let doc
+    try { doc = await docCache.getDoc(fullPath) } catch { continue }
+    const lines = doc.lines
     for (const word of words) {
       lines.forEach((line, i) => {
         if (line.toLowerCase().includes(word)) {
@@ -744,7 +374,6 @@ async function autoSearch(userMessage) {
 
   if (results.length === 0) return null
 
-  // Deduplicate and limit
   const seen = new Set()
   const unique = results.filter(r => {
     const key = `${r.file}:${r.line}`
@@ -1027,6 +656,72 @@ function isRefusal(text, markers) {
   return markers.some(m => low.includes(m))
 }
 
+const PRUNED_TOOL_STUB = '[earlier tool result pruned to fit context]'
+
+function estimatePromptTokens(messages, tools) {
+  let chars = 0
+  for (const m of messages) {
+    chars += 24
+    if (typeof m.content === 'string') chars += m.content.length
+    if (Array.isArray(m.tool_calls)) {
+      for (const tc of m.tool_calls) {
+        chars += (tc.function?.name?.length || 0) + (tc.function?.arguments?.length || 0) + 32
+      }
+    }
+  }
+  const toolChars = tools?.length ? JSON.stringify(tools).length : 0
+  // Conservative ratio (~1.65 chars/token) for mixed Hebrew/Markdown/code.
+  return Math.ceil(chars / 1.65) + Math.ceil(toolChars / 2.5) + 64
+}
+
+function fitMessagesToContext(messages, tools, ctxLength, numPredict) {
+  const ctx = ctxLength || 32768
+  const out = numPredict || 2048
+  const maxPromptTokens = Math.max(4096, ctx - out - 1024)
+  if (estimatePromptTokens(messages, tools) <= maxPromptTokens) return 0
+
+  let pruned = 0
+  let lastAssistantToolIdx = -1
+  for (let i = messages.length - 1; i >= 0; i--) {
+    if (messages[i].role === 'assistant' && Array.isArray(messages[i].tool_calls)) {
+      lastAssistantToolIdx = i
+      break
+    }
+  }
+
+  for (let i = 1; i < messages.length; i++) {
+    if (estimatePromptTokens(messages, tools) <= maxPromptTokens) break
+    if (lastAssistantToolIdx >= 0 && i >= lastAssistantToolIdx) break
+    const m = messages[i]
+    if (m.role === 'tool' && typeof m.content === 'string' && m.content !== PRUNED_TOOL_STUB) {
+      m.content = PRUNED_TOOL_STUB
+      pruned++
+    }
+  }
+
+  let lastUserIdx = -1
+  for (let i = messages.length - 1; i >= 0; i--) {
+    if (messages[i].role === 'user') { lastUserIdx = i; break }
+  }
+  for (let i = 1; i < lastUserIdx; i++) {
+    if (estimatePromptTokens(messages, tools) <= maxPromptTokens) break
+    const m = messages[i]
+    if ((m.role === 'user' || m.role === 'assistant') && typeof m.content === 'string' && m.content.length > 200) {
+      m.content = m.content.slice(0, 120) + '\n[earlier message trimmed to fit context]'
+      pruned++
+    }
+  }
+  for (let i = 1; i < messages.length; i++) {
+    if (estimatePromptTokens(messages, tools) <= maxPromptTokens) break
+    const m = messages[i]
+    if (m.role === 'tool' && typeof m.content === 'string' && m.content.length > 1500) {
+      m.content = m.content.slice(0, 1200) + '\n[tool result trimmed to fit context]'
+      pruned++
+    }
+  }
+  return pruned
+}
+
 // Drive the full multi-step agent loop, writing AI SDK data-stream parts.
 async function streamChatResponse({ writer, systemPrompt, uiMessages, signal, annotations }) {
   const send = (type, value) => writer.write(formatDataStreamPart(type, value))
@@ -1036,6 +731,8 @@ async function streamChatResponse({ writer, systemPrompt, uiMessages, signal, an
   if (annotations) send('message_annotations', annotations)
   const temp = AGENT?.runtime?.temperature ?? 0
   const maxSteps = AGENT?.runtime?.max_steps || 10
+  const ctxLength = AGENT?.model?.context_length || 32768
+  const numPredict = AGENT?.runtime?.num_predict || 2048
   const tools = buildTools()
 
   // History → plain user/assistant text. Reasoning is display-only and prior tool
@@ -1054,9 +751,9 @@ async function streamChatResponse({ writer, systemPrompt, uiMessages, signal, an
     const text = uiText(m)
     if (text) messages.push({ role: m.role, content: text })
   }
-  // Ambient question for the semantic supplement in search_content: the latest user
-  // turn (the model only passes short patterns; the question ranks embeddings well).
-  currentQuestion = [...messages].reverse().find(m => m.role === 'user')?.content || ''
+  // Request-scoped question for the semantic supplement in search_content.
+  const userQuestion = [...messages].reverse().find(m => m.role === 'user')?.content || ''
+  currentQuestion = userQuestion
 
   // Loop error-recovery policy — read from the shared agent package.
   const rec = AGENT?.runtime?.recovery || {}
@@ -1070,6 +767,8 @@ async function streamChatResponse({ writer, systemPrompt, uiMessages, signal, an
   let emptyRetry = false, pointerRetry = false, unfollowedPointer = false, answered = false
   let finalTurn = null
   for (let step = 0; step < maxSteps; step++) {
+    const pruned = fitMessagesToContext(messages, tools, ctxLength, numPredict)
+    if (pruned > 0) console.log(`[api] context guard pruned ${pruned} message(s) before step ${step} (ctx=${ctxLength})`)
     send('start_step', { messageId: `aristo-${rid}-step-${step}` })
     const turn = await streamOneLlamaTurn({ messages, tools, temp, send, signal })
     promptTokens += turn.promptTokens
@@ -1086,15 +785,16 @@ async function streamChatResponse({ writer, systemPrompt, uiMessages, signal, an
           function: { name: tc.name, arguments: JSON.stringify(tc.args || {}) },
         })),
       })
+      unfollowedPointer = false
       for (const tc of turn.toolCalls) {
         send('tool_call', { toolCallId: tc.id, toolName: tc.name, args: tc.args })
         let result
-        try { result = capToolResult(await TOOL_IMPLS[tc.name](tc.args)) }
+        try { result = capToolResult(await TOOL_IMPLS[tc.name](tc.args, { question: userQuestion })) }
         catch (e) { result = { error: e.message } }
         send('tool_result', { toolCallId: tc.id, result })
         const resText = typeof result === 'string' ? result : JSON.stringify(result)
         messages.push({ role: 'tool', tool_call_id: tc.id, content: resText })
-        unfollowedPointer = recPointerMarks.some(m => resText.includes(m))
+        if (recPointerMarks.some(m => resText.includes(m))) unfollowedPointer = true
       }
       send('finish_step', { finishReason: 'tool-calls', usage: stepUsage, isContinued: false })
       continue
@@ -1124,6 +824,8 @@ async function streamChatResponse({ writer, systemPrompt, uiMessages, signal, an
   // Out of steps: force one final answer with tools DISABLED.
   if (!answered) {
     messages.push({ role: 'user', content: recFinal })
+    const pruned = fitMessagesToContext(messages, [], ctxLength, numPredict)
+    if (pruned > 0) console.log(`[api] context guard pruned ${pruned} message(s) before final step (ctx=${ctxLength})`)
     send('start_step', { messageId: `aristo-${rid}-step-final` })
     const turn = await streamOneLlamaTurn({ messages, tools: [], temp, send, signal })
     promptTokens += turn.promptTokens
@@ -1426,24 +1128,9 @@ const server = http.createServer(async (req, res) => {
         res.end(JSON.stringify({ error: 'File not found' }))
         return
       }
-
-      const ext = path.extname(filename).toLowerCase()
-      let content = ''
-
-      if (ext === '.pdf') {
-        const buf = fs.readFileSync(fullPath)
-        const parser = new PDFParse({ data: buf })
-        const data = await parser.getText()
-        content = data.text
-      } else if (ext === '.docx') {
-        const result = await mammoth.extractRawText({ path: fullPath })
-        content = result.value
-      } else {
-        content = fs.readFileSync(fullPath, 'utf-8')
-      }
-
+      const doc = await docCache.getDoc(fullPath)
       res.writeHead(200, { 'Content-Type': 'application/json' })
-      res.end(JSON.stringify({ filename, content }))
+      res.end(JSON.stringify({ filename, content: doc.text }))
     } catch (err) {
       res.writeHead(500, { 'Content-Type': 'application/json' })
       res.end(JSON.stringify({ error: err.message }))
@@ -1451,13 +1138,12 @@ const server = http.createServer(async (req, res) => {
     return
   }
 
-  // List all documents
-  // Embedding-index status: fresh | stale | building | error | unknown (+progress).
+  // Embedding-index status: disabled | fresh | stale | building | error | unknown (+progress).
   // Cheap by design (fingerprint vs in-memory index; no vector loads) — the UI polls it.
   if (req.method === 'GET' && req.url === '/embeddings/status') {
-    let status = embedState.status
+    let status = isEmbeddingsDisabled() ? 'disabled' : embedState.status
     try {
-      if (status !== 'building') {
+      if (status !== 'building' && status !== 'disabled') {
         const fp = corpusFingerprint(DOCS_PATH)
         status = (memIndex && memIndex.fingerprint === fp) ? 'fresh'
           : (status === 'error' ? 'error' : 'stale')
@@ -1475,6 +1161,11 @@ const server = http.createServer(async (req, res) => {
 
   // Kick the embedding build (async; poll /embeddings/status for progress).
   if (req.method === 'POST' && req.url === '/embeddings/build') {
+    if (isEmbeddingsDisabled()) {
+      res.writeHead(202, { 'Content-Type': 'application/json' })
+      res.end(JSON.stringify({ started: false, alreadyBuilding: false, disabled: true }))
+      return
+    }
     const already = embedState.status === 'building'
     if (!already) buildEmbeddings(DOCS_PATH)  // fire and poll — errors land in embedState
     res.writeHead(202, { 'Content-Type': 'application/json' })
@@ -1526,6 +1217,7 @@ const server = http.createServer(async (req, res) => {
       req.on('data', chunk => chunks.push(chunk))
       req.on('end', () => {
         fs.writeFileSync(dest, Buffer.concat(chunks))
+        docCache.clear()
         memIndex = null  // corpus changed → semantic index stale until rebuilt
         console.log(`[api] document uploaded: ${filename} (embedding index now stale)`)
         res.writeHead(200, { 'Content-Type': 'application/json' })
@@ -1549,6 +1241,7 @@ const server = http.createServer(async (req, res) => {
         return
       }
       fs.unlinkSync(fullPath)
+      docCache.clear()
       memIndex = null  // corpus changed → semantic index stale until rebuilt
       console.log(`[api] document deleted: ${filename} (embedding index now stale)`)
       res.writeHead(200, { 'Content-Type': 'application/json' })

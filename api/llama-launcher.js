@@ -123,8 +123,12 @@ function startLlamaServers({
     if (onLog) onLog('llama', msg + '\n')
   }
 
+  const disableEmbeddings = /^(1|true|yes)$/i.test(String(process.env.ARISTO_DISABLE_EMBEDDINGS || '').trim())
+
   let embedProc = null
-  if (embedModelPath) {
+  if (disableEmbeddings) {
+    console.log('[llama-embed] disabled via ARISTO_DISABLE_EMBEDDINGS')
+  } else if (embedModelPath) {
     const embedArgs = [
       '-m', embedModelPath,
       '--host', '127.0.0.1',
