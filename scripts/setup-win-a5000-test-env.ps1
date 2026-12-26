@@ -91,7 +91,9 @@ function Download-Resumable {
   $part = "$OutFile.part"
   if ($curl) {
     Ok "downloading $Label via curl.exe (resumable)..."
-    & $curl.Source -L --fail --retry 5 --retry-delay 3 -C - -o $part $Url
+    $curlArgs = @('-L', '--fail', '--retry', '5', '--retry-delay', '3', '-C', '-', '-o', $part, $Url)
+    if ([Console]::IsOutputRedirected) { $curlArgs = @('-sS') + $curlArgs }
+    & $curl.Source @curlArgs
     if ($LASTEXITCODE -ne 0) { Die "Download failed for $Url (curl exit $LASTEXITCODE)" }
   } else {
     Ok "downloading $Label via Invoke-WebRequest..."
@@ -114,15 +116,23 @@ Ok ("CPU:  {0} ({1} logical cores)" -f $cpuInfo.Name.Trim(), $cpuInfo.NumberOfLo
 Ok ("RAM:  {0} GB | Disk free: {1} GB" -f $ramGB, $freeGB)
 if ($freeGB -lt 30) { Warn "Only ${freeGB} GB free - Qwen3.8-27B (~16.5 GB) + bge-m3 + llama.cpp + node_modules need ~25-35 GB." }
 
-$nvidiaSmi = Get-Command 'nvidia-smi' -ErrorAction SilentlyContinue
-if (-not $nvidiaSmi -and (Test-Path 'C:\Windows\System32\nvidia-smi.exe')) {
-  $nvidiaSmi = Get-Item 'C:\Windows\System32\nvidia-smi.exe'
+$nvidiaSmiPath = $null
+$smiCmd = Get-Command 'nvidia-smi' -ErrorAction SilentlyContinue
+if ($smiCmd -and $smiCmd.Source) {
+  $nvidiaSmiPath = $smiCmd.Source
+} elseif (Test-Path 'C:\Windows\System32\nvidia-smi.exe') {
+  $nvidiaSmiPath = 'C:\Windows\System32\nvidia-smi.exe'
+} elseif (Test-Path 'C:\Program Files\NVIDIA Corporation\NVSMI\nvidia-smi.exe') {
+  $nvidiaSmiPath = 'C:\Program Files\NVIDIA Corporation\NVSMI\nvidia-smi.exe'
 }
-if ($nvidiaSmi) {
-  $gpuLines = & $nvidiaSmi.FullName --query-gpu=name,memory.total,driver_version --format=csv,noheader 2>$null
+if ($nvidiaSmiPath) {
+  $gpuLines = & $nvidiaSmiPath --query-gpu=name,memory.total,driver_version --format=csv,noheader 2>$null
   foreach ($line in $gpuLines) { Ok "GPU:  $line" }
-  $vramMB = [int]((& $nvidiaSmi.FullName --query-gpu=memory.total --format=csv,noheader,nounits 2>$null | Select-Object -First 1).Trim())
-  if ($vramMB -lt 22000) { Warn "GPU has $([math]::Round($vramMB/1024,1)) GB VRAM (< 22 GB). Qwen3.8-27B Q4_K_M needs a 24 GB card for full GPU offload." }
+  $vramRaw = (& $nvidiaSmiPath --query-gpu=memory.total --format=csv,noheader,nounits 2>$null | Select-Object -First 1)
+  if ($vramRaw) {
+    $vramMB = [int]$vramRaw.Trim()
+    if ($vramMB -lt 22000) { Warn "GPU has $([math]::Round($vramMB/1024,1)) GB VRAM (< 22 GB). Qwen3.8-27B Q4_K_M needs a 24 GB card for full GPU offload." }
+  }
 } else {
   Warn 'nvidia-smi not found - make sure NVIDIA drivers are installed before testing CUDA inference.'
 }
