@@ -159,7 +159,7 @@ def write_reassemble_helpers(target_dir: Path, manifest: list[dict], part_hashes
     # 3. reassemble.ps1
     ps1 = r'''<#
 .SYNOPSIS
-  Reassemble sanitized ("הלבנה") Aristo model parts into resources\models and verify SHA-256.
+  Reassemble sanitized (halvana) Aristo model parts into resources\models and verify SHA-256.
 .EXAMPLE
   powershell -ExecutionPolicy Bypass -File reassemble.ps1 -TargetDir "C:\Program Files\Aristo\resources\models"
 #>
@@ -197,7 +197,7 @@ foreach ($m in $manifest.models) {
   try {
     foreach ($partName in $m.parts) {
       if (-not $allFiles.ContainsKey($partName)) {
-        throw "Missing part '$partName' — copy all batch_* folders into $SourceDir first."
+        throw "Missing part '$partName' - copy all batch_* folders into $SourceDir first."
       }
       Write-Host "    + $partName"
       $inStream = [System.IO.File]::OpenRead($allFiles[$partName])

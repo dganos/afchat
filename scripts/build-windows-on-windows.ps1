@@ -38,7 +38,7 @@
 param(
   [switch]$Force,
   [switch]$RefreshLlama,
-  [switch]$SkipModels, # Installer only — models ship as standalone GGUF assets
+  [switch]$SkipModels, # Installer only - models ship as standalone GGUF assets
                        # built by scripts/package-model-assets.py.
   [switch]$Portable,   # Build portable app+models zips instead of an NSIS installer
   [ValidateSet('none', 'cuda-12.4', 'cuda-13.5')] [string]$Cuda = 'cuda-12.4',
@@ -49,7 +49,7 @@ param(
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'   # IWR's progress bar cripples download speed on PS 5.1
 
-# ── Paths ─────────────────────────────────────────────────────────────────────
+# -- Paths ---------------------------------------------------------------------
 $Root      = Split-Path -Parent $PSScriptRoot
 $Dist      = Join-Path $Root 'dist'
 $Unpacked  = Join-Path $Dist 'win-unpacked'
@@ -67,7 +67,7 @@ function Ok  ($m) { Write-Host "    $m" -ForegroundColor Green }
 function Warn($m) { Write-Host "WARNING: $m" -ForegroundColor Yellow }
 function Die ($m) { Write-Host "ERROR: $m" -ForegroundColor Red; exit 1 }
 
-# ── Helpers ───────────────────────────────────────────────────────────────────
+# -- Helpers -------------------------------------------------------------------
 
 # Create a STORED (uncompressed) zip. Store, not deflate: GGUF weights are
 # incompressible, so deflate just burns CPU. Uses .NET ZipArchive directly.
@@ -217,7 +217,7 @@ function Expand-LlamaZip {
   } finally { $zip.Dispose() }
 }
 
-# ── Pre-flight ────────────────────────────────────────────────────────────────
+# -- Pre-flight ----------------------------------------------------------------
 if ($env:OS -ne 'Windows_NT') { Die 'This script must run on Windows. For a macOS cross-build use scripts/build-windows.sh.' }
 foreach ($exe in 'node', 'npm', 'npx') {
   if (-not (Get-Command $exe -ErrorAction SilentlyContinue)) { Die "$exe was not found on PATH." }
@@ -233,12 +233,12 @@ if (-not $Force -and $Portable -and (Test-Path $AppZip) -and (Test-Path $ModelsZ
 
 $drive = (Get-Item $Root).PSDrive
 $freeGB = [math]::Floor($drive.Free / 1GB)
-if ($freeGB -lt 15) { Warn "only ${freeGB} GB free on $($drive.Name): — build needs ~15 GB headroom." }
+if ($freeGB -lt 15) { Warn "only ${freeGB} GB free on $($drive.Name): - build needs ~15 GB headroom." }
 
 if (-not (Test-Path (Join-Path $PkgDir 'package.json'))) { Die "agent package missing: $PkgDir" }
 $buildCfg = (Get-Content (Join-Path $Root 'package.json') -Raw | ConvertFrom-Json).build
 if (-not ($buildCfg.files -contains 'packages/**/*')) {
-  Die 'package.json build.files is missing "packages/**/*" — the agent package would not be bundled.'
+  Die 'package.json build.files is missing "packages/**/*" - the agent package would not be bundled.'
 }
 $pkgJson   = Get-Content (Join-Path $PkgDir 'package.json') -Raw | ConvertFrom-Json
 $modelId   = $pkgJson.model.id
@@ -247,7 +247,7 @@ $embedId   = $pkgJson.embed_model.id
 $embedFile = $pkgJson.embed_model.file
 
 if (-not (Test-Path $DocsDir) -or -not (Get-ChildItem $DocsDir -File -Recurse -ErrorAction SilentlyContinue)) {
-  Warn 'resources\documents is empty — the bundle will ship with NO documents to answer from.'
+  Warn 'resources\documents is empty - the bundle will ship with NO documents to answer from.'
 }
 
 $chatFiles  = Find-GgufFiles -ConfiguredFile $modelFile -Hint 'qwen3.8' -ExcludeHint $embedId
@@ -265,7 +265,7 @@ if (-not $SkipModels -and $shipFiles.Count -eq 0) {
 $tag = Resolve-LlamaReleaseTag
 Info "Build plan: runtime='llama.cpp $tag ($Cuda)', model='$modelId', embed='$embedId', docs='$DocsDir', out='$Dist'"
 
-# ── 1. Windows llama.cpp runtime ──────────────────────────────────────────────
+# -- 1. Windows llama.cpp runtime ----------------------------------------------
 Info '[1/5] Preparing Windows llama.cpp runtime'
 $binAsset = if ($Cuda -eq 'none') { "llama-$tag-bin-win-cpu-x64.zip" } else { "llama-$tag-bin-win-$Cuda-x64.zip" }
 $binUrl   = "https://github.com/ggml-org/llama.cpp/releases/download/$tag/$binAsset"
@@ -296,19 +296,19 @@ if ($Cuda -ne 'none') {
 }
 
 if (-not (Test-Path (Join-Path $LlamaDir 'llama-server.exe'))) {
-  Die 'llama-server.exe was not extracted — check the llama.cpp release archive.'
+  Die 'llama-server.exe was not extracted - check the llama.cpp release archive.'
 }
 $dllCount = (Get-ChildItem -Path $LlamaDir -Filter '*.dll' -ErrorAction SilentlyContinue).Count
 Ok ("llama-server runtime: {0}, {1} DLLs ({2})" -f (Get-SizeStr (Join-Path $LlamaDir 'llama-server.exe')), $dllCount, $Cuda)
 
-# ── 2. Install dependencies (pulls the Windows canvas binary) ──────────────────
+# -- 2. Install dependencies (pulls the Windows canvas binary) ------------------
 Info '[2/5] npm install (fetches @napi-rs/canvas-win32-x64-msvc)'
 Push-Location $Root
 try {
   npm install --no-audit --no-fund
   if ($LASTEXITCODE -ne 0) { Die 'npm install failed.' }
 
-  # ── 3. Next.js static export + electron-builder ────────────────────────────
+  # -- 3. Next.js static export + electron-builder ----------------------------
   Info '[3/5] next build'
   npx next build
   if ($LASTEXITCODE -ne 0) { Die 'next build failed.' }
@@ -328,7 +328,7 @@ try {
 
 if (-not (Test-Path $Unpacked)) { Die 'dist\win-unpacked was not produced.' }
 
-# ── 3b. Regression guards ─────────────────────────────────────────────────────
+# -- 3b. Regression guards -----------------------------------------------------
 Info 'Verifying the bundle'
 $canvas = Get-ChildItem -Path (Join-Path $Unpacked 'resources\app.asar.unpacked') -Recurse -Filter 'skia.win32-x64-msvc.node' -ErrorAction SilentlyContinue | Select-Object -First 1
 if (-not $canvas) { Die 'canvas Windows binary (skia.win32-x64-msvc.node) is NOT in the bundle.' }
@@ -340,7 +340,7 @@ $bundledLlama = Join-Path $Unpacked 'resources\llama\llama-server.exe'
 if (-not (Test-Path $bundledLlama)) { Die 'resources\llama\llama-server.exe missing from the bundle.' }
 Ok ("bundled llama-server.exe present: {0}" -f (Get-SizeStr $bundledLlama))
 
-# ── 4. Zip: app + GGUF models, split for GitHub's 2 GB/file limit ────────────
+# -- 4. Zip: app + GGUF models, split for GitHub's 2 GB/file limit ------------
 if ($Portable) {
   Info '[5/5] Creating portable zip(s)'
   Ok 'app zip (no models)...'
@@ -369,7 +369,7 @@ else {
   Ok ("installer: {0}  ({1})" -f $setup.Name, (Get-SizeStr $setup.FullName))
   if ($SkipModels) {
     Write-Host ''
-    Write-Host 'Build complete (installer, NO models — standalone distribution)' -ForegroundColor Green
+    Write-Host 'Build complete (installer, NO models - standalone distribution)' -ForegroundColor Green
     Write-Host 'Release / install:' -ForegroundColor Cyan
     Write-Host ("  - Upload {0} plus the GGUF assets from scripts/package-model-assets.py" -f $setup.Name)
     Write-Host '    (Aristo-model-qwen3.8-27b.zip[.partNN] + Aristo-model-core-embeddings.zip + .sha256).'

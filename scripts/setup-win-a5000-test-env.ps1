@@ -1,7 +1,7 @@
 <#
 .SYNOPSIS
   Provision a turnkey Aristo (llama.cpp + qwen3.8-27b + bge-m3) test environment
-  on a Windows machine with an NVIDIA RTX A5000 (24 GB VRAM) — e.g. a cloud VM
+  on a Windows machine with an NVIDIA RTX A5000 (24 GB VRAM) - e.g. a cloud VM
   (TensorDock / AirGPU / HOSTKEY / AWS G5) or an HP Z4 G4 workstation.
 
 .DESCRIPTION
@@ -101,7 +101,7 @@ function Download-Resumable {
   Ok "$Label ready ($(Get-SizeStr $OutFile))"
 }
 
-# ── 1. Hardware & toolchain pre-flight ────────────────────────────────────────
+# -- 1. Hardware & toolchain pre-flight ----------------------------------------
 Info '[1/6] Checking target hardware (Z4 G4 / RTX A5000 profile)'
 if ($env:OS -ne 'Windows_NT') { Die 'This script must run on Windows.' }
 
@@ -112,7 +112,7 @@ $freeGB = [math]::Floor((Get-Item $Root).PSDrive.Free / 1GB)
 Ok ("OS:   {0} ({1})" -f $osInfo.Caption, $osInfo.Version)
 Ok ("CPU:  {0} ({1} logical cores)" -f $cpuInfo.Name.Trim(), $cpuInfo.NumberOfLogicalProcessors)
 Ok ("RAM:  {0} GB | Disk free: {1} GB" -f $ramGB, $freeGB)
-if ($freeGB -lt 30) { Warn "Only ${freeGB} GB free — Qwen3.8-27B (~16.5 GB) + bge-m3 + llama.cpp + node_modules need ~25-35 GB." }
+if ($freeGB -lt 30) { Warn "Only ${freeGB} GB free - Qwen3.8-27B (~16.5 GB) + bge-m3 + llama.cpp + node_modules need ~25-35 GB." }
 
 $nvidiaSmi = Get-Command 'nvidia-smi' -ErrorAction SilentlyContinue
 if (-not $nvidiaSmi -and (Test-Path 'C:\Windows\System32\nvidia-smi.exe')) {
@@ -124,7 +124,7 @@ if ($nvidiaSmi) {
   $vramMB = [int]((& $nvidiaSmi.FullName --query-gpu=memory.total --format=csv,noheader,nounits 2>$null | Select-Object -First 1).Trim())
   if ($vramMB -lt 22000) { Warn "GPU has $([math]::Round($vramMB/1024,1)) GB VRAM (< 22 GB). Qwen3.8-27B Q4_K_M needs a 24 GB card for full GPU offload." }
 } else {
-  Warn 'nvidia-smi not found — make sure NVIDIA drivers are installed before testing CUDA inference.'
+  Warn 'nvidia-smi not found - make sure NVIDIA drivers are installed before testing CUDA inference.'
 }
 
 foreach ($exe in 'node', 'npm', 'git') {
@@ -139,7 +139,7 @@ $pkgJson = Get-Content $PkgFile -Raw | ConvertFrom-Json
 $chatFile  = if ($pkgJson.model.file) { $pkgJson.model.file } else { 'qwen3.8-27b-Q4_K_M.gguf' }
 $embedFile = if ($pkgJson.embed_model.file) { $pkgJson.embed_model.file } else { 'bge-m3-Q8_0.gguf' }
 
-# ── 2. Download llama.cpp Windows runtime ─────────────────────────────────────
+# -- 2. Download llama.cpp Windows runtime -------------------------------------
 $tag = Resolve-LlamaReleaseTag
 Info "[2/6] Staging llama.cpp $tag ($Cuda) into resources\llama"
 $binAsset = if ($Cuda -eq 'none') { "llama-$tag-bin-win-cpu-x64.zip" } else { "llama-$tag-bin-win-$Cuda-x64.zip" }
@@ -174,7 +174,7 @@ if (-not (Test-Path (Join-Path $LlamaDir 'llama-server.exe'))) { Die 'llama-serv
 $dllCount = (Get-ChildItem -Path $LlamaDir -Filter '*.dll' -ErrorAction SilentlyContinue).Count
 Ok ("llama-server.exe ready ({0}, {1} DLLs)" -f (Get-SizeStr (Join-Path $LlamaDir 'llama-server.exe')), $dllCount)
 
-# ── 3. Download GGUF models ───────────────────────────────────────────────────
+# -- 3. Download GGUF models ---------------------------------------------------
 if (-not $SkipModels) {
   Info '[3/6] Staging GGUF models into resources\models'
   Download-Resumable -Url $EmbedModelUrl -OutFile (Join-Path $ModelsDir $embedFile) -Label 'bge-m3 (embedding)'
@@ -183,30 +183,19 @@ if (-not $SkipModels) {
   Info '[3/6] Skipping model downloads (-SkipModels)'
 }
 
-# ── 4. Seed sample document if resources\documents is empty ───────────────────
+# -- 4. Seed sample document if resources\documents is empty -------------------
 Info '[4/6] Checking resources\documents'
 $existingDocs = Get-ChildItem -Path $DocsDir -File -Recurse -ErrorAction SilentlyContinue
 if (-not $existingDocs) {
   $sampleDoc = Join-Path $DocsDir 'smoke-helicopter.md'
-  @"
-# מדריך בדיקה — מסוק ינשוף (UH-60)
-
-## ממדים ומשקלים
-| פרמטר | ערך |
-|---|---|
-| אורך כולל (מאף עד קצה זנב) | 19.76 מטר |
-| משקל המראה מרבי | 9,979 ק"ג |
-| מהירות מרבית (Vne) | 193 קשר |
-
-## מערכת הידראולית
-לחץ עבודה נומינלי במצבר (ACCUMULATOR) הוא 3,000 PSI, ולחץ מינימלי להנעה הוא 2,800 PSI.
-"@ | Set-Content -Path $sampleDoc -Encoding UTF8
+  $sampleB64 = 'IyDXnteT16jXmdeaINeR15PXmden15Qg4oCUINee16HXldenINeZ16DXqdeV16MgKFVILTYwKQoKIyMg157XnteT15nXnSDXldee16nXp9ec15nXnQp8INek16jXnteY16ggfCDXoteo15ogfAp8LS0tfC0tLXwKfCDXkNeV16jXmiDXm9eV15zXnCAo157XkNejINei15Mg16fXpteUINeW16DXkSkgfCAxOS43NiDXnteY16ggfAp8INee16nXp9ecINeU157XqNeQ15Qg157XqNeR15kgfCA5LDk3OSDXpyLXkiB8Cnwg157XlNeZ16jXldeqINee16jXkdeZ16ogKFZuZSkgfCAxOTMg16fXqdeoIHwKCiMjINee16LXqNeb16og15TXmdeT16jXkNeV15zXmdeqCtec15fXpSDXoteR15XXk9eUINeg15XXnteZ16DXnNeZINeR157XpteR16ggKEFDQ1VNVUxBVE9SKSDXlNeV15AgMywwMDAgUFNJLCDXldec15fXpSDXnteZ16DXmdee15zXmSDXnNeU16DXoteUINeU15XXkCAyLDgwMCBQU0kuCg=='
+  [System.IO.File]::WriteAllBytes($sampleDoc, [System.Convert]::FromBase64String($sampleB64))
   Ok "seeded sample Hebrew test document: $sampleDoc"
 } else {
   Ok ("found {0} existing document(s) in resources\documents" -f $existingDocs.Count)
 }
 
-# ── 5. Install Node deps + build UI ───────────────────────────────────────────
+# -- 5. Install Node deps + build UI -------------------------------------------
 Info '[5/6] Installing Node dependencies'
 Push-Location $Root
 try {
@@ -219,13 +208,13 @@ try {
   }
 } finally { Pop-Location }
 
-# ── 6. Optional automated E2E verification ────────────────────────────────────
+# -- 6. Optional automated E2E verification ------------------------------------
 if ($Verify) {
   Info '[6/6] Running automated E2E verification (scripts/verify-a5000-e2e.mjs)'
   Push-Location $Root
   try {
     node scripts/verify-a5000-e2e.mjs
-    if ($LASTEXITCODE -ne 0) { Die 'E2E verification failed — see output above.' }
+    if ($LASTEXITCODE -ne 0) { Die 'E2E verification failed - see output above.' }
   } finally { Pop-Location }
 } else {
   Info '[6/6] Setup complete'
