@@ -45,9 +45,9 @@
 ### הכנת המודלים להלבנה (תיקייה ≤ 10 GB, קובץ ≤ 2 GB)
 
 ```bash
-python3 scripts/package-for-halvana.py --download
+python3 scripts/package-for-halbana.py --download
 ```
-מייצר תחת `dist/halvana/` תיקיות `batch_01/`, `batch_02/`, `batch_03/` שכל אחת מהן קטנה מ-10 GB וכל קובץ בה קטן מ-2 GB, יחד עם `SHA256SUMS.txt` ו-`reassemble.bat` לאיחוד ואימות אוטומטי ב-Windows המנותק.
+מייצר תחת `dist/halbana/` תיקיות `batch_01/`, `batch_02/`, `batch_03/` שכל אחת מהן קטנה מ-10 GB וכל קובץ בה קטן מ-2 GB, יחד עם `SHA256SUMS.txt` ו-`reassemble.bat` לאיחוד ואימות אוטומטי ב-Windows המנותק.
 
 ---
 
@@ -96,3 +96,9 @@ python3 scripts/package-for-halvana.py --download
   ```powershell
   powershell -ExecutionPolicy Bypass -File scripts\build-windows-on-windows.ps1 -SkipModels
   ```
+- **כיבוי אוטומטי אחרי שעה של חוסר שימוש (מניעת עלויות GPU מיותרות):**
+  ```powershell
+  powershell -ExecutionPolicy Bypass -File scripts\install-auto-shutdown.ps1 -IdleMinutes 60
+  ```
+  מתקין Scheduled Task (`AristoAutoShutdownIdle`) שבודק כל 5 דקות פעילות RDP, ניצול GPU (`>= 5%`), עומס CPU (`>= 15%`) ותהליכי בנייה/הורדה, ומכבה את ה-VM (`Stop-Computer -Force`) לאחר 60 דקות רצופות של חוסר פעילות. להשהיה זמנית: יצירת `C:\ProgramData\Aristo\disable-auto-shutdown`.
+

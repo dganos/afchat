@@ -5,7 +5,7 @@ Enforces strict transfer constraints:
   - Every single file is strictly <= MAX_FILE_BYTES   (default: 1,900,000,000 B = 1.90 GB < 2 GB)
   - Every batch folder is strictly <= MAX_FOLDER_BYTES (default: 9,600,000,000 B = 9.60 GB < 10 GB)
 
-Layout produced under OUT_DIR (default: dist/halvana/):
+Layout produced under OUT_DIR (default: dist/halbana/):
   batch_01/
     qwen3.8-27b-Q4_K_M.gguf.part00   (1.90 GB)
     qwen3.8-27b-Q4_K_M.gguf.part01   (1.90 GB)
@@ -17,16 +17,16 @@ Layout produced under OUT_DIR (default: dist/halvana/):
     SHA256SUMS.txt                   (SHA-256 of every part AND every reassembled .gguf)
     reassemble.bat                   (double-click on Windows air-gapped box)
     reassemble.ps1                   (rejoins parts, verifies SHA-256, places into resources\\models)
-    README-HALVANA.txt
+    README-HALBANA.txt
 
 Note: Parts are raw binary slices (not nested zips) so CDR/sanitization scanners
 see flat binary chunks with no archive recursion, and `copy /b` / PowerShell
 rejoins them in seconds with zero extra tools required on the air-gapped Windows box.
 
 Usage:
-    python3 scripts/package-for-halvana.py
-    python3 scripts/package-for-halvana.py --download          # download missing GGUFs from HF first
-    python3 scripts/package-for-halvana.py --out dist/halvana  # custom output dir
+    python3 scripts/package-for-halbana.py
+    python3 scripts/package-for-halbana.py --download          # download missing GGUFs from HF first
+    python3 scripts/package-for-halbana.py --out dist/halbana  # custom output dir
 """
 
 from __future__ import annotations
@@ -159,7 +159,7 @@ def write_reassemble_helpers(target_dir: Path, manifest: list[dict], part_hashes
     # 3. reassemble.ps1
     ps1 = r'''<#
 .SYNOPSIS
-  Reassemble sanitized (halvana) Aristo model parts into resources\models and verify SHA-256.
+  Reassemble sanitized (halbana) Aristo model parts into resources\models and verify SHA-256.
 .EXAMPLE
   powershell -ExecutionPolicy Bypass -File reassemble.ps1 -TargetDir "C:\Program Files\Aristo\resources\models"
 #>
@@ -233,7 +233,7 @@ Write-Host "Copy them into <Aristo install dir>\resources\models and start Arist
     )
     (target_dir / "reassemble.bat").write_text(bat, encoding="utf-8")
 
-    # 5. README-HALVANA.txt
+    # 5. README-HALBANA.txt
     readme = (
         "Aristo — חבילת מודלים להלבנה (qwen3.8-27b + bge-m3)\r\n"
         "====================================================\r\n\r\n"
@@ -247,13 +247,13 @@ Write-Host "Copy them into <Aristo install dir>\resources\models and start Arist
         "   או פשוט לחצו פעמיים על reassemble.bat (מאחד לתוך assembled_models ומוודא SHA-256).\r\n"
         "3. הפעילו את Aristo.\r\n"
     )
-    (target_dir / "README-HALVANA.txt").write_text(readme, encoding="utf-8")
+    (target_dir / "README-HALBANA.txt").write_text(readme, encoding="utf-8")
 
 
 def main() -> None:
     ap = argparse.ArgumentParser(description="Package Aristo GGUF models for sanitization (<=10 GB/folder, <=2 GB/file).")
     ap.add_argument("--models-dir", type=Path, default=Path(os.environ.get("MODELS_DIR", ROOT / "resources" / "models")))
-    ap.add_argument("--out", type=Path, default=ROOT / "dist" / "halvana")
+    ap.add_argument("--out", type=Path, default=ROOT / "dist" / "halbana")
     ap.add_argument("--max-file-bytes", type=int, default=MAX_FILE_BYTES)
     ap.add_argument("--max-folder-bytes", type=int, default=MAX_FOLDER_BYTES)
     ap.add_argument("--download", action="store_true", help="Download missing GGUF files from Hugging Face first")
