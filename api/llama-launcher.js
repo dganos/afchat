@@ -96,6 +96,8 @@ function startLlamaServers({
   const numThread = parseInt(process.env.ARISTO_NUM_THREAD, 10) || 0
   const gpuLayers = process.env.ARISTO_GPU_LAYERS || '99'
   const embedGpuLayers = process.env.ARISTO_EMBED_GPU_LAYERS || '0'
+  const chatParallel = process.env.ARISTO_LLAMA_PARALLEL || '1'
+  const chatCacheRam = process.env.ARISTO_LLAMA_CACHE_RAM || '2048'
   const ctxSize = pkg.model?.context_length || 32768
 
   let chatProc = null
@@ -105,6 +107,8 @@ function startLlamaServers({
       '--host', '127.0.0.1',
       '--port', String(chatPort),
       '-c', String(ctxSize),
+      '-np', String(chatParallel),
+      '--cache-ram', String(chatCacheRam),
       '--jinja',
       '-fa', 'on',
       '-ctk', kvType,

@@ -134,6 +134,7 @@ const EMBED_MODEL = EMBED_CFG.id || 'bge-m3'
 const EMBED_MAX_CHARS = EMBED_CFG.max_input_chars || 1600  // cap per input: bge-m3 token limit
 const SEM_TOPK = EMBED_CFG.top_k || 3
 const SEM_MIN_COS = 0.45
+const SEM_MAX_CHARS = EMBED_CFG.max_supplement_chars || 2400
 const RESULT_CAP = AGENT?.runtime?.max_tool_result_chars || 8000
 
 // Kept for backward compatibility; streamChatResponse passes request-scoped question ctx.
@@ -271,9 +272,23 @@ async function semanticSupplement(baseDir, question, scopeRels) {
   } catch { return '' }
   const picks = dotTopK(index.vecs, index.dim, index.blocks, qvNorm, scopeRels, SEM_TOPK, SEM_MIN_COS)
   if (!picks.length) return ''
-  const body = picks.map(x => formatBlockDisp(x.blk)).join('\n\n')
-  return '\n\n[Related passages by MEANING (semantic search on the question — the ' +
-    'wording may differ from your search terms; verify the value before using):]\n\n' + body
+  const header = '\n\n[Related passages by MEANING (semantic search on the question — the ' +
+    'wording may differ from your search terms; verify the value before using):]\n\n'
+  const bodyBudget = Math.max(400, SEM_MAX_CHARS - header.length)
+  const parts = []
+  let used = 0
+  for (const x of picks) {
+    let disp = formatBlockDisp(x.blk)
+    if (!parts.length && disp.length > bodyBudget) {
+      const cut = disp.lastIndexOf('\n', bodyBudget - 2)
+      disp = (cut > 200 ? disp.slice(0, cut) : disp.slice(0, bodyBudget - 1)) + '…'
+    } else if (used + (parts.length ? 2 : 0) + disp.length > bodyBudget) {
+      break
+    }
+    used += (parts.length ? 2 : 0) + disp.length
+    parts.push(disp)
+  }
+  return parts.length ? header + parts.join('\n\n') : ''
 }
 
 const TOOL_IMPLS = {
@@ -657,6 +672,20 @@ function isRefusal(text, markers) {
 }
 
 const PRUNED_TOOL_STUB = '[earlier tool result pruned to fit context]'
+const RAW_TOOL_CALL_RE = /<tool_call\b[\s\S]*?(?:<\/tool_call>|$)|<\|tool_call>[\s\S]*?(?:<tool_call\|>|$)/gi
+const RAW_TOOL_CALL_NUDGE = 'Tool calls are no longer available. Do not output <tool_call> markup. Based only on the documents you have read, give your final plain-text answer now.'
+
+function hasRawToolCallMarkup(text) {
+  RAW_TOOL_CALL_RE.lastIndex = 0
+  return RAW_TOOL_CALL_RE.test(text || '')
+}
+
+function stripRawToolCallMarkup(text) {
+  return (text || '')
+    .replace(RAW_TOOL_CALL_RE, '')
+    .replace(/<\/?tool_call>|<\|tool_call>|<tool_call\|>/gi, '')
+    .trim()
+}
 
 function estimatePromptTokens(messages, tools) {
   let chars = 0
@@ -826,10 +855,40 @@ async function streamChatResponse({ writer, systemPrompt, uiMessages, signal, an
     messages.push({ role: 'user', content: recFinal })
     const pruned = fitMessagesToContext(messages, [], ctxLength, numPredict)
     if (pruned > 0) console.log(`[api] context guard pruned ${pruned} message(s) before final step (ctx=${ctxLength})`)
-    send('start_step', { messageId: `aristo-${rid}-step-final` })
-    const turn = await streamOneLlamaTurn({ messages, tools: [], temp, send, signal })
+    let bufText = ''
+    const bufferedSend = (type, value) => {
+      if (type === 'text') bufText += value
+      else send(type, value)
+    }
+    const runFinal = async (stepId) => {
+      bufText = ''
+      send('start_step', { messageId: stepId })
+      try {
+        return await streamOneLlamaTurn({ messages, tools: [], temp, send: bufferedSend, signal })
+      } catch (e) {
+        const partial = stripRawToolCallMarkup(bufText)
+        if (partial) send('text', partial)
+        throw e
+      }
+    }
+
+    let turn = await runFinal(`aristo-${rid}-step-final`)
     promptTokens += turn.promptTokens
     completionTokens += turn.completionTokens
+    if (hasRawToolCallMarkup(turn.content)) {
+      console.warn('[api] chat: forced-final turn emitted raw <tool_call> markup; retrying once without tools')
+      send('finish_step', { finishReason: 'stop', usage: { promptTokens: turn.promptTokens, completionTokens: turn.completionTokens }, isContinued: true })
+      messages.push({ role: 'assistant', content: turn.content })
+      messages.push({ role: 'user', content: RAW_TOOL_CALL_NUDGE })
+      fitMessagesToContext(messages, [], ctxLength, numPredict)
+      turn = await runFinal(`aristo-${rid}-step-final-retry`)
+      promptTokens += turn.promptTokens
+      completionTokens += turn.completionTokens
+    }
+
+    const cleaned = hasRawToolCallMarkup(turn.content) ? stripRawToolCallMarkup(turn.content) : turn.content
+    turn = { ...turn, content: cleaned }
+    if (turn.content) send('text', turn.content)
     send('finish_step', { finishReason: turn.doneReason === 'length' ? 'length' : 'stop', usage: { promptTokens: turn.promptTokens, completionTokens: turn.completionTokens }, isContinued: false })
     finalTurn = turn
   }
@@ -883,11 +942,25 @@ const server = http.createServer(async (req, res) => {
     return
   }
 
-  // Warm-up status — the UI polls this and blocks input with a loader until
-  // llama-server finishes loading qwen3.8-27b and priming the prompt prefix.
+  // Warm-up status — verifies live llama-server /health once warm-up completed so
+  // a crashed/restarting llama-server never reports stale ready: true.
   if (req.method === 'GET' && req.url === '/ready') {
+    let ready = modelReady
+    let err = modelError
+    if (ready) {
+      try {
+        const h = await fetch(`${LLAMA_BASE}/health`, { signal: AbortSignal.timeout(2000) })
+        if (!h.ok) {
+          ready = false
+          err = `llama-server /health returned ${h.status}`
+        }
+      } catch (e) {
+        ready = false
+        err = `llama-server unreachable: ${e?.message || e}`
+      }
+    }
     res.writeHead(200, { 'Content-Type': 'application/json' })
-    res.end(JSON.stringify({ ready: modelReady, model: currentModel, error: modelError }))
+    res.end(JSON.stringify({ ready, model: currentModel, error: err }))
     return
   }
 

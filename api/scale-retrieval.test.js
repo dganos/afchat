@@ -377,3 +377,271 @@ test('binary embedding build and search_content preserve semantic supplement wit
   }
 })
 
+test('semanticSupplement caps payload (~2400 chars) so long semantic blocks never starve lexical matches', async () => {
+  const fake = createFakeLlama()
+  const llamaPort = await fake.listen()
+  const freePort = () => new Promise((resolve) => {
+    const s = require('net').createServer().listen(0, '127.0.0.1', () => { const p = s.address().port; s.close(() => resolve(p)) })
+  })
+  const apiPort = await freePort()
+  const tmp = makeTmpDir('aristo-semcap-')
+  const docs = path.join(tmp, 'docs'); fs.mkdirSync(docs)
+  // Build 3 large paragraph blocks (~1500 chars each) plus 60 short keyword lines
+  const lines = ['# Synthetic Cap Test']
+  for (let b = 0; b < 3; b++) {
+    lines.push(`## Big Block ${b}`)
+    lines.push(Array.from({ length: 12 }, (_, k) => `Long semantic block ${b} line ${k}: ` + 'z'.repeat(100)).join('\n'))
+    lines.push('')
+  }
+  lines.push('## Lexical Table')
+  for (let i = 0; i < 60; i++) {
+    lines.push(`row_${i} target_token value_${i} ` + 'y'.repeat(90))
+  }
+  fs.writeFileSync(path.join(docs, 'cap.md'), lines.join('\n'), 'utf-8')
+
+  let child
+  try {
+    child = spawn(process.execPath, [path.join(__dirname, 'chat.js')], {
+      env: {
+        ...process.env,
+        ARISTO_LLAMA_PORT: String(llamaPort),
+        ARISTO_LLAMA_EMBED_PORT: String(llamaPort),
+        ARISTO_API_PORT: String(apiPort),
+        ARISTO_DISABLE_EMBEDDINGS: '0',
+        DOCS_PATH: docs,
+        ARISTO_DATA_DIR: path.join(tmp, 'data'),
+      },
+      stdio: ['ignore', 'pipe', 'pipe'],
+    })
+    let ready = false
+    for (let i = 0; i < 100; i++) {
+      try {
+        const r = await (await fetch(`http://127.0.0.1:${apiPort}/ready`)).json()
+        if (r.ready) { ready = true; break }
+      } catch {}
+      await new Promise((r) => setTimeout(r, 100))
+    }
+    assert.ok(ready)
+    await fetch(`http://127.0.0.1:${apiPort}/embeddings/build`, { method: 'POST' })
+    for (let i = 0; i < 50; i++) {
+      const s = await (await fetch(`http://127.0.0.1:${apiPort}/embeddings/status`)).json()
+      if (s.status === 'fresh') break
+      await new Promise((r) => setTimeout(r, 50))
+    }
+
+    fake.setScript([
+      {
+        chunks: [{
+          tool_calls: [{
+            index: 0, id: 'c_cap', type: 'function',
+            function: { name: 'search_content', arguments: JSON.stringify({ pattern: 'target_token', path: 'cap.md', context: 0 }) },
+          }],
+        }],
+        doneReason: 'tool_calls',
+      },
+      { chunks: [{ content: 'OK.' }] },
+    ])
+    const r = await fetch(`http://127.0.0.1:${apiPort}/chat`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ messages: [{ role: 'user', content: 'Q?', parts: [{ type: 'text', text: 'Q?' }] }] }),
+    })
+    assert.strictEqual(r.status, 200)
+    await r.text()
+    const toolMsg = fake.chatRequests[1].messages.find(m => m.role === 'tool')
+    const parsed = JSON.parse(toolMsg.content)
+    const marker = '[Related passages by MEANING'
+    const idx = parsed.text.indexOf(marker)
+    assert.ok(idx > 0, 'semantic supplement should be present')
+    const lexicalLen = idx
+    const supLen = parsed.text.length - idx
+    assert.ok(supLen <= 2450, `semantic supplement must be capped near 2400 chars, got ${supLen}`)
+    assert.ok(lexicalLen >= 5000, `lexical portion must keep >=5000 chars headroom, got ${lexicalLen}`)
+  } finally {
+    child?.kill()
+    await fake.close()
+    fs.rmSync(tmp, { recursive: true, force: true })
+  }
+})
+
+test('forced-final turn retries on raw <tool_call> XML and strips leftover markup', async () => {
+  const fake = createFakeLlama()
+  const llamaPort = await fake.listen()
+  const freePort = () => new Promise((resolve) => {
+    const s = require('net').createServer().listen(0, '127.0.0.1', () => { const p = s.address().port; s.close(() => resolve(p)) })
+  })
+  const apiPort = await freePort()
+  const tmp = makeTmpDir('aristo-xmlguard-')
+  const docs = path.join(tmp, 'docs'); fs.mkdirSync(docs)
+  fs.writeFileSync(path.join(docs, 'doc.md'), '# Doc\n\n## Sec\nValue 42 units.\n', 'utf-8')
+
+  let child
+  try {
+    child = spawn(process.execPath, [path.join(__dirname, 'chat.js')], {
+      env: {
+        ...process.env,
+        ARISTO_LLAMA_PORT: String(llamaPort),
+        ARISTO_LLAMA_EMBED_PORT: String(llamaPort),
+        ARISTO_API_PORT: String(apiPort),
+        ARISTO_DISABLE_EMBEDDINGS: '1',
+        DOCS_PATH: docs,
+        ARISTO_DATA_DIR: path.join(tmp, 'data'),
+      },
+      stdio: ['ignore', 'pipe', 'pipe'],
+    })
+    for (let i = 0; i < 100; i++) {
+      try {
+        const r = await (await fetch(`http://127.0.0.1:${apiPort}/ready`)).json()
+        if (r.ready) break
+      } catch {}
+      await new Promise((r) => setTimeout(r, 100))
+    }
+
+    // 8 tool-call steps (exhausting max_steps=8), then forced-final emits raw <tool_call>,
+    // then retry turn returns clean plain-text answer.
+    const eightToolSteps = Array.from({ length: 8 }, (_, s) => ({
+      chunks: [{
+        tool_calls: [{
+          index: 0, id: `c_${s}`, type: 'function',
+          function: { name: 'list_directory', arguments: '{"path":"."}' },
+        }],
+      }],
+      doneReason: 'tool_calls',
+    }))
+    fake.setScript([
+      ...eightToolSteps,
+      { chunks: [{ content: '<tool_call>\n{"name":"search_content","arguments":{"pattern":"42"}}\n</tool_call>' }] },
+      { chunks: [{ content: 'The value is 42 units (doc.md).' }] },
+    ])
+
+    const r1 = await fetch(`http://127.0.0.1:${apiPort}/chat`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ messages: [{ role: 'user', content: 'Value?', parts: [{ type: 'text', text: 'Value?' }] }] }),
+    })
+    assert.strictEqual(r1.status, 200)
+    const raw1 = await r1.text()
+    let text1 = ''
+    for (const line of raw1.split('\n')) {
+      const m = line.match(/^0:(.*)$/)
+      if (m) text1 += JSON.parse(m[1])
+    }
+    assert.strictEqual(text1, 'The value is 42 units (doc.md).')
+    assert.ok(!text1.includes('<tool_call>'), 'raw <tool_call> XML must never leak into streamed answer')
+    assert.strictEqual(fake.chatRequests.length, 10, 'expected 8 tool turns + 1 forced-final + 1 XML-guard retry')
+    assert.strictEqual(fake.chatRequests[9].tools, undefined, 'retry turn must run with tools disabled')
+
+    // Case 2: if retry STILL contains trailing <tool_call> markup, strip it cleanly
+    fake.setScript([
+      ...eightToolSteps,
+      { chunks: [{ content: '<tool_call>{"name":"read_text_file","arguments":{"path":"doc.md"}}</tool_call>' }] },
+      { chunks: [{ content: 'Clean answer 42 (doc.md).<tool_call>{"name":"x"}</tool_call>' }] },
+    ])
+    const r2 = await fetch(`http://127.0.0.1:${apiPort}/chat`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ messages: [{ role: 'user', content: 'Value?', parts: [{ type: 'text', text: 'Value?' }] }] }),
+    })
+    assert.strictEqual(r2.status, 200)
+    const raw2 = await r2.text()
+    let text2 = ''
+    for (const line of raw2.split('\n')) {
+      const m = line.match(/^0:(.*)$/)
+      if (m) text2 += JSON.parse(m[1])
+    }
+    assert.strictEqual(text2, 'Clean answer 42 (doc.md).')
+  } finally {
+    child?.kill()
+    await fake.close()
+    fs.rmSync(tmp, { recursive: true, force: true })
+  }
+})
+
+test('GET /ready checks live llama-server health and llama-launcher passes -np 1 --cache-ram 2048', async () => {
+  const { startLlamaServers } = require('./llama-launcher')
+  const tmp = makeTmpDir('aristo-ready-launch-')
+  try {
+    // 1. Verify llama-launcher passes -np 1 --cache-ram 2048 and honors overrides
+    const modelsDir = path.join(tmp, 'models'); fs.mkdirSync(modelsDir)
+    const chatGguf = path.join(modelsDir, 'qwen3.8-27b-Q4_K_M.gguf')
+    const embedGguf = path.join(modelsDir, 'bge-m3-Q8_0.gguf')
+    fs.writeFileSync(chatGguf, 'fake-gguf')
+    fs.writeFileSync(embedGguf, 'fake-embed')
+    const argsOut = path.join(tmp, 'args.txt')
+    const fakeBin = path.join(tmp, 'fake-llama.sh')
+    fs.writeFileSync(fakeBin, `#!/bin/sh\necho "$@" >> "${argsOut}"\nsleep 5\n`, { mode: 0o755 })
+
+    const prevBin = process.env.ARISTO_LLAMA_BIN
+    const prevDis = process.env.ARISTO_DISABLE_EMBEDDINGS
+    process.env.ARISTO_LLAMA_BIN = fakeBin
+    process.env.ARISTO_DISABLE_EMBEDDINGS = '1'
+    const launched = startLlamaServers({
+      llamaDir: tmp,
+      modelsDir,
+      agentPackagePath: path.join(__dirname, '../packages/aristo-agent'),
+      chatPort: '19435',
+      embedPort: '19436',
+    })
+    assert.ok(launched.chatProc, 'chatProc should spawn')
+    assert.strictEqual(launched.embedProc, null, 'embedProc must be skipped when ARISTO_DISABLE_EMBEDDINGS=1')
+    for (let i = 0; i < 20 && !fs.existsSync(argsOut); i++) await new Promise(r => setTimeout(r, 50))
+    launched.stop()
+    if (prevBin === undefined) delete process.env.ARISTO_LLAMA_BIN
+    else process.env.ARISTO_LLAMA_BIN = prevBin
+    if (prevDis === undefined) delete process.env.ARISTO_DISABLE_EMBEDDINGS
+    else process.env.ARISTO_DISABLE_EMBEDDINGS = prevDis
+
+    const recorded = fs.readFileSync(argsOut, 'utf-8')
+    assert.ok(recorded.includes('-np 1'), `expected -np 1 in llama-chat args, got: ${recorded}`)
+    assert.ok(recorded.includes('--cache-ram 2048'), `expected --cache-ram 2048 in llama-chat args, got: ${recorded}`)
+
+    // 2. Verify GET /ready reflects live llama-server health (not stale cached true)
+    const fake = createFakeLlama()
+    const llamaPort = await fake.listen()
+    const freePort = () => new Promise((resolve) => {
+      const s = require('net').createServer().listen(0, '127.0.0.1', () => { const p = s.address().port; s.close(() => resolve(p)) })
+    })
+    const apiPort = await freePort()
+    const docs = path.join(tmp, 'docs'); fs.mkdirSync(docs)
+    fs.writeFileSync(path.join(docs, 'd.md'), '# D\nText\n')
+    let child
+    try {
+      child = spawn(process.execPath, [path.join(__dirname, 'chat.js')], {
+        env: {
+          ...process.env,
+          ARISTO_LLAMA_PORT: String(llamaPort),
+          ARISTO_LLAMA_EMBED_PORT: String(llamaPort),
+          ARISTO_API_PORT: String(apiPort),
+          ARISTO_DISABLE_EMBEDDINGS: '1',
+          DOCS_PATH: docs,
+          ARISTO_DATA_DIR: path.join(tmp, 'data'),
+        },
+        stdio: ['ignore', 'pipe', 'pipe'],
+      })
+      for (let i = 0; i < 100; i++) {
+        try {
+          const r = await (await fetch(`http://127.0.0.1:${apiPort}/ready`)).json()
+          if (r.ready) break
+        } catch {}
+        await new Promise((r) => setTimeout(r, 100))
+      }
+      const rUp = await (await fetch(`http://127.0.0.1:${apiPort}/ready`)).json()
+      assert.strictEqual(rUp.ready, true)
+
+      await fake.close()
+      const rDown = await (await fetch(`http://127.0.0.1:${apiPort}/ready`)).json()
+      assert.strictEqual(rDown.ready, false, 'GET /ready must return false when llama-server is dead')
+
+      await fake.listen(llamaPort)
+      const rRecovered = await (await fetch(`http://127.0.0.1:${apiPort}/ready`)).json()
+      assert.strictEqual(rRecovered.ready, true, 'GET /ready must recover once llama-server /health returns 200')
+    } finally {
+      child?.kill()
+      await fake.close()
+    }
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true })
+  }
+})
+
+
