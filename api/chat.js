@@ -541,14 +541,16 @@ function postLlamaStream(pathname, payload, signal) {
 // forwarding reasoning_content → `reasoning` and content → `text` parts live,
 // accumulating streamed OpenAI tool_calls, and retrying on transient connection
 // resets only before anything has been emitted.
-async function streamOneLlamaTurn({ messages, tools, temp, send, signal, modelOverride, knownTools }) {
+async function streamOneLlamaTurn({ messages, tools, toolChoice, temp, send, signal, modelOverride, knownTools }) {
   const transientRetries = AGENT?.runtime?.recovery?.transient_retries || 1
+  const sendCachePrompt = process.env.ARISTO_ENGINE !== 'vllm' && process.env.ARISTO_CACHE_PROMPT !== '0'
   for (let attempt = 0; ; attempt++) {
     const dec = new TextDecoder()
     let buf = '', content = '', emitted = false
     let gotDone = false, gotFinish = false, doneReason = null, thinkingChars = 0
     const tcMap = new Map()
     let promptTokens = 0, completionTokens = 0
+    let cacheN = null, promptMs = null, predictedMs = null
 
     let failure = { err: null }, bodyStarted = false
     try {
@@ -556,10 +558,12 @@ async function streamOneLlamaTurn({ messages, tools, temp, send, signal, modelOv
         model: modelOverride || currentModel,
         messages,
         tools: tools?.length ? tools : undefined,
+        tool_choice: (tools?.length && toolChoice) ? toolChoice : undefined,
         stream: true,
         stream_options: { include_usage: true },
         temperature: temp,
         max_tokens: AGENT?.runtime?.num_predict || undefined,
+        ...(sendCachePrompt ? { cache_prompt: true } : {}),
         ...thinkingKwargs(),
       }, signal)
       const r = sent.res
@@ -620,6 +624,9 @@ async function streamOneLlamaTurn({ messages, tools, temp, send, signal, modelOv
         if (d.timings) {
           if (!promptTokens && d.timings.prompt_n) promptTokens = d.timings.prompt_n
           if (!completionTokens && d.timings.predicted_n) completionTokens = d.timings.predicted_n
+          if (d.timings.cache_n != null) cacheN = d.timings.cache_n
+          if (d.timings.prompt_ms != null) promptMs = Math.round(d.timings.prompt_ms)
+          if (d.timings.predicted_ms != null) predictedMs = Math.round(d.timings.predicted_ms)
         }
       }
 
@@ -659,7 +666,7 @@ async function streamOneLlamaTurn({ messages, tools, temp, send, signal, modelOv
       toolCalls.push({ id: tc.id || `call_${idx}_${tc.name}`, name: tc.name, args: args || {} })
     }
 
-    return { content, toolCalls, promptTokens, completionTokens, doneReason: doneReason || 'stop', thinkingChars }
+    return { content, toolCalls, promptTokens, completionTokens, cacheN, promptMs, predictedMs, doneReason: doneReason || 'stop', thinkingChars }
   }
 }
 
@@ -850,10 +857,11 @@ async function streamChatResponse({ writer, systemPrompt, uiMessages, signal, an
     break
   }
 
-  // Out of steps: force one final answer with tools DISABLED.
+  // Out of steps: force one final answer keeping `tools` identical + tool_choice="none"
+  // so the <system+tools> KV cache prefix at token 0 stays 100% intact.
   if (!answered) {
     messages.push({ role: 'user', content: recFinal })
-    const pruned = fitMessagesToContext(messages, [], ctxLength, numPredict)
+    const pruned = fitMessagesToContext(messages, tools, ctxLength, numPredict)
     if (pruned > 0) console.log(`[api] context guard pruned ${pruned} message(s) before final step (ctx=${ctxLength})`)
     let bufText = ''
     const bufferedSend = (type, value) => {
@@ -864,7 +872,7 @@ async function streamChatResponse({ writer, systemPrompt, uiMessages, signal, an
       bufText = ''
       send('start_step', { messageId: stepId })
       try {
-        return await streamOneLlamaTurn({ messages, tools: [], temp, send: bufferedSend, signal })
+        return await streamOneLlamaTurn({ messages, tools, toolChoice: 'none', temp, send: bufferedSend, signal })
       } catch (e) {
         const partial = stripRawToolCallMarkup(bufText)
         if (partial) send('text', partial)
@@ -875,12 +883,12 @@ async function streamChatResponse({ writer, systemPrompt, uiMessages, signal, an
     let turn = await runFinal(`aristo-${rid}-step-final`)
     promptTokens += turn.promptTokens
     completionTokens += turn.completionTokens
-    if (hasRawToolCallMarkup(turn.content)) {
-      console.warn('[api] chat: forced-final turn emitted raw <tool_call> markup; retrying once without tools')
+    if (turn.toolCalls?.length || hasRawToolCallMarkup(turn.content)) {
+      console.warn('[api] chat: forced-final turn emitted tool call/XML; retrying once with plain-text nudge')
       send('finish_step', { finishReason: 'stop', usage: { promptTokens: turn.promptTokens, completionTokens: turn.completionTokens }, isContinued: true })
-      messages.push({ role: 'assistant', content: turn.content })
+      messages.push({ role: 'assistant', content: turn.content || '' })
       messages.push({ role: 'user', content: RAW_TOOL_CALL_NUDGE })
-      fitMessagesToContext(messages, [], ctxLength, numPredict)
+      fitMessagesToContext(messages, tools, ctxLength, numPredict)
       turn = await runFinal(`aristo-${rid}-step-final-retry`)
       promptTokens += turn.promptTokens
       completionTokens += turn.completionTokens

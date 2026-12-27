@@ -529,7 +529,9 @@ test('forced-final turn retries on raw <tool_call> XML and strips leftover marku
     assert.strictEqual(text1, 'The value is 42 units (doc.md).')
     assert.ok(!text1.includes('<tool_call>'), 'raw <tool_call> XML must never leak into streamed answer')
     assert.strictEqual(fake.chatRequests.length, 10, 'expected 8 tool turns + 1 forced-final + 1 XML-guard retry')
-    assert.strictEqual(fake.chatRequests[9].tools, undefined, 'retry turn must run with tools disabled')
+    assert.strictEqual(fake.chatRequests[0].cache_prompt, true, 'cache_prompt should be enabled by default')
+    assert.strictEqual(fake.chatRequests[9].tool_choice, 'none', 'forced-final retry must pass tool_choice=none')
+    assert.deepStrictEqual(fake.chatRequests[9].tools, fake.chatRequests[0].tools, 'tools array must stay identical to preserve KV prefix')
 
     // Case 2: if retry STILL contains trailing <tool_call> markup, strip it cleanly
     fake.setScript([
