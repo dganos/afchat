@@ -50,6 +50,52 @@ function spawnServer(bin, args, label, onLog) {
   return proc
 }
 
+function buildChatServerArgs({
+  chatModelPath,
+  chatPort = process.env.ARISTO_LLAMA_PORT || '11435',
+  ctxSize = 32768,
+  modelAlias = 'qwen3.8-27b',
+  kvType = defaultKvCacheType(),
+  gpuLayers = process.env.ARISTO_GPU_LAYERS || '99',
+  numThread = parseInt(process.env.ARISTO_NUM_THREAD, 10) || 0,
+  chatParallel = process.env.ARISTO_LLAMA_PARALLEL || '1',
+  chatCacheRam = process.env.ARISTO_LLAMA_CACHE_RAM || '4096',
+  specType = process.env.ARISTO_LLAMA_SPEC_TYPE ?? 'draft-mtp,ngram-mod',
+  specDraftNMax = process.env.ARISTO_LLAMA_SPEC_DRAFT_N_MAX || '3',
+  specNgramMin = process.env.ARISTO_LLAMA_SPEC_NGRAM_MIN || '4',
+  specNgramMax = process.env.ARISTO_LLAMA_SPEC_NGRAM_MAX || '24',
+  disableMtp = /^(1|true|yes)$/i.test(String(process.env.ARISTO_DISABLE_MTP || '').trim()),
+}) {
+  const args = [
+    '-m', chatModelPath,
+    '--host', '127.0.0.1',
+    '--port', String(chatPort),
+    '-c', String(ctxSize),
+    '-np', String(chatParallel),
+    '--cache-ram', String(chatCacheRam),
+    '--jinja',
+    '-fa', 'on',
+    '-ctk', kvType,
+    '-ctv', kvType,
+    '-ngl', String(gpuLayers),
+    '--alias', modelAlias,
+    '--no-webui',
+  ]
+  const specClean = String(specType || '').trim()
+  if (!disableMtp && specClean && !/^(none|off)$/i.test(specClean)) {
+    const specLow = specClean.toLowerCase()
+    args.push('--spec-type', specClean)
+    if (specLow.includes('draft')) {
+      args.push('--spec-draft-n-max', String(specDraftNMax))
+    }
+    if (specLow.includes('ngram-mod')) {
+      args.push('--spec-ngram-mod-n-min', String(specNgramMin), '--spec-ngram-mod-n-max', String(specNgramMax))
+    }
+  }
+  if (numThread > 0) args.push('-t', String(numThread))
+  return args
+}
+
 function startLlamaServers({
   llamaDir,
   modelsDir,
@@ -60,6 +106,7 @@ function startLlamaServers({
 }) {
   const binName = process.platform === 'win32' ? 'llama-server.exe' : 'llama-server'
   const bin = process.env.ARISTO_LLAMA_BIN || path.join(llamaDir, binName)
+  const engineMode = String(process.env.ARISTO_ENGINE || '').trim().toLowerCase()
 
   let pkg = null
   try {
@@ -94,34 +141,25 @@ function startLlamaServers({
 
   const kvType = defaultKvCacheType()
   const numThread = parseInt(process.env.ARISTO_NUM_THREAD, 10) || 0
-  const gpuLayers = process.env.ARISTO_GPU_LAYERS || '99'
   const embedGpuLayers = process.env.ARISTO_EMBED_GPU_LAYERS || '0'
-  const chatParallel = process.env.ARISTO_LLAMA_PARALLEL || '1'
-  const chatCacheRam = process.env.ARISTO_LLAMA_CACHE_RAM || '2048'
   const ctxSize = pkg.model?.context_length || 32768
 
   let chatProc = null
-  if (chatModelPath) {
-    const chatArgs = [
-      '-m', chatModelPath,
-      '--host', '127.0.0.1',
-      '--port', String(chatPort),
-      '-c', String(ctxSize),
-      '-np', String(chatParallel),
-      '--cache-ram', String(chatCacheRam),
-      '--jinja',
-      '-fa', 'on',
-      '-ctk', kvType,
-      '-ctv', kvType,
-      '-ngl', String(gpuLayers),
-      '--alias', pkg.model?.id || 'qwen3.8-27b',
-      '--no-webui',
-    ]
-    if (numThread > 0) chatArgs.push('-t', String(numThread))
+  if (engineMode === 'qwen4-lite') {
+    console.log(`[llama-chat] skipped (ARISTO_ENGINE=qwen4-lite; external server expected on 127.0.0.1:${chatPort})`)
+  } else if (chatModelPath) {
+    const chatArgs = buildChatServerArgs({
+      chatModelPath,
+      chatPort,
+      ctxSize,
+      modelAlias: pkg.model?.id || 'qwen3.8-27b',
+      kvType,
+      numThread,
+    })
     console.log(`[llama-chat] starting ${bin} with model ${chatModelPath} on 127.0.0.1:${chatPort}`)
     chatProc = spawnServer(bin, chatArgs, 'llama-chat', onLog)
   } else {
-    const expected = pkg.model?.file || 'qwen3.8-27b-Q4_K_M.gguf'
+    const expected = pkg.model?.file || 'Qwen3.8-27B-UD-Q4_K_S.gguf'
     const msg = `[llama] FATAL: chat model GGUF not found in ${modelsDir} (expected ${expected}).`
     console.error(msg)
     if (onLog) onLog('llama', msg + '\n')
@@ -163,4 +201,4 @@ function startLlamaServers({
   return { chatProc, embedProc, chatModelPath, embedModelPath, stop }
 }
 
-module.exports = { startLlamaServers, defaultKvCacheType }
+module.exports = { startLlamaServers, buildChatServerArgs, defaultKvCacheType }

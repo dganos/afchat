@@ -8,8 +8,8 @@
   1. Checks GPU (nvidia-smi), CPU, RAM, and free disk space.
   2. Downloads the latest ggml-org/llama.cpp Windows CUDA runtime + cudart DLLs
      into resources\llama\.
-  3. Downloads Qwen3.8-27B-Q4_K_M.gguf (~16.5 GB) and bge-m3-Q8_0.gguf (~635 MB)
-     into resources\models\ using resumable curl.exe downloads.
+  3. Downloads Qwen3.8-27B-UD-Q4_K_S.gguf (~15.4 GB, with inline MTP head) and
+     bge-m3-Q8_0.gguf (~635 MB) into resources\models\ using resumable curl.exe.
   4. Installs Node dependencies (`npm install`) and builds the UI (`next build`).
   5. Seeds a sample Hebrew document in resources\documents\ if empty.
   6. Optionally runs the automated end-to-end verification suite (-Verify).
@@ -22,8 +22,8 @@
 [CmdletBinding()]
 param(
   [ValidateSet('cuda-12.4', 'cuda-13.5', 'none')] [string]$Cuda = 'cuda-12.4',
-  [string]$LlamaTag = '',
-  [string]$ChatModelUrl = 'https://huggingface.co/ggml-org/Qwen3.8-27B-GGUF/resolve/main/Qwen3.8-27B-Q4_K_M.gguf',
+  [string]$LlamaTag = 'b13727',
+  [string]$ChatModelUrl = 'https://huggingface.co/unsloth/Qwen3.8-27B-GGUF/resolve/main/Qwen3.8-27B-UD-Q4_K_S.gguf',
   [string]$EmbedModelUrl = 'https://huggingface.co/gpustack/bge-m3-GGUF/resolve/main/bge-m3-Q8_0.gguf',
   [switch]$RefreshLlama,
   [switch]$SkipModels,
@@ -114,7 +114,7 @@ $freeGB = [math]::Floor((Get-Item $Root).PSDrive.Free / 1GB)
 Ok ("OS:   {0} ({1})" -f $osInfo.Caption, $osInfo.Version)
 Ok ("CPU:  {0} ({1} logical cores)" -f $cpuInfo.Name.Trim(), $cpuInfo.NumberOfLogicalProcessors)
 Ok ("RAM:  {0} GB | Disk free: {1} GB" -f $ramGB, $freeGB)
-if ($freeGB -lt 30) { Warn "Only ${freeGB} GB free - Qwen3.8-27B (~16.5 GB) + bge-m3 + llama.cpp + node_modules need ~25-35 GB." }
+if ($freeGB -lt 30) { Warn "Only ${freeGB} GB free - Qwen3.8-27B-UD-Q4_K_S (~15.4 GB) + bge-m3 + llama.cpp + node_modules need ~25-35 GB." }
 
 $nvidiaSmiPath = $null
 $smiCmd = Get-Command 'nvidia-smi' -ErrorAction SilentlyContinue
@@ -131,7 +131,7 @@ if ($nvidiaSmiPath) {
   $vramRaw = (& $nvidiaSmiPath --query-gpu=memory.total --format=csv,noheader,nounits 2>$null | Select-Object -First 1)
   if ($vramRaw) {
     $vramMB = [int]$vramRaw.Trim()
-    if ($vramMB -lt 22000) { Warn "GPU has $([math]::Round($vramMB/1024,1)) GB VRAM (< 22 GB). Qwen3.8-27B Q4_K_M needs a 24 GB card for full GPU offload." }
+    if ($vramMB -lt 22000) { Warn "GPU has $([math]::Round($vramMB/1024,1)) GB VRAM (< 22 GB). Qwen3.8-27B-UD-Q4_K_S needs a 24 GB card for full GPU offload." }
   }
 } else {
   Warn 'nvidia-smi not found - make sure NVIDIA drivers are installed before testing CUDA inference.'
@@ -146,7 +146,7 @@ Ok ("Node: {0} | npm: {1}" -f (& node -v), (& npm -v))
 
 New-Item -ItemType Directory -Force -Path $CacheDir, $LlamaDir, $ModelsDir, $DocsDir | Out-Null
 $pkgJson = Get-Content $PkgFile -Raw | ConvertFrom-Json
-$chatFile  = if ($pkgJson.model.file) { $pkgJson.model.file } else { 'qwen3.8-27b-Q4_K_M.gguf' }
+$chatFile  = if ($pkgJson.model.file) { $pkgJson.model.file } else { 'Qwen3.8-27B-UD-Q4_K_S.gguf' }
 $embedFile = if ($pkgJson.embed_model.file) { $pkgJson.embed_model.file } else { 'bge-m3-Q8_0.gguf' }
 
 # -- 2. Download llama.cpp Windows runtime -------------------------------------
@@ -236,4 +236,6 @@ if ($Verify) {
   Write-Host '       npm start'
   Write-Host '  3. Build the Windows NSIS installer:' -ForegroundColor Cyan
   Write-Host '       powershell -ExecutionPolicy Bypass -File scripts\build-windows-on-windows.ps1 -SkipModels'
+  Write-Host '  Fallback for heavier (19+ GB) or non-MTP GGUFs on 32 GB RAM:' -ForegroundColor DarkGray
+  Write-Host '       set ARISTO_LLAMA_CACHE_RAM=2048 and/or ARISTO_DISABLE_MTP=1'
 }

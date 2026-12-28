@@ -559,13 +559,29 @@ test('forced-final turn retries on raw <tool_call> XML and strips leftover marku
   }
 })
 
-test('GET /ready checks live llama-server health and llama-launcher passes -np 1 --cache-ram 2048', async () => {
-  const { startLlamaServers } = require('./llama-launcher')
+test('GET /ready checks live llama-server health and llama-launcher passes -np 1 --cache-ram 4096 + MTP flags', async () => {
+  const { startLlamaServers, buildChatServerArgs } = require('./llama-launcher')
   const tmp = makeTmpDir('aristo-ready-launch-')
   try {
-    // 1. Verify llama-launcher passes -np 1 --cache-ram 2048 and honors overrides
+    // 0. Pure buildChatServerArgs unit checks
+    const defArgs = buildChatServerArgs({ chatModelPath: 'm.gguf' })
+    assert.ok(defArgs.includes('--cache-ram') && defArgs[defArgs.indexOf('--cache-ram') + 1] === '4096')
+    assert.ok(defArgs.includes('--spec-type') && defArgs[defArgs.indexOf('--spec-type') + 1] === 'draft-mtp,ngram-mod')
+    assert.ok(defArgs.includes('--spec-draft-n-max') && defArgs[defArgs.indexOf('--spec-draft-n-max') + 1] === '3')
+    assert.ok(defArgs.includes('--spec-ngram-mod-n-min') && defArgs[defArgs.indexOf('--spec-ngram-mod-n-min') + 1] === '4')
+    assert.ok(defArgs.includes('--spec-ngram-mod-n-max') && defArgs[defArgs.indexOf('--spec-ngram-mod-n-max') + 1] === '24')
+
+    const noSpecArgs = buildChatServerArgs({ chatModelPath: 'm.gguf', specType: 'none' })
+    assert.ok(!noSpecArgs.includes('--spec-type'))
+    const disabledMtpArgs = buildChatServerArgs({ chatModelPath: 'm.gguf', disableMtp: true })
+    assert.ok(!disabledMtpArgs.includes('--spec-type'))
+    const mtpOnlyArgs = buildChatServerArgs({ chatModelPath: 'm.gguf', specType: 'draft-mtp' })
+    assert.ok(mtpOnlyArgs.includes('--spec-draft-n-max'))
+    assert.ok(!mtpOnlyArgs.includes('--spec-ngram-mod-n-min'))
+
+    // 1. Verify llama-launcher spawns chatProc with -np 1 --cache-ram 4096 + MTP flags and honors ARISTO_ENGINE=qwen4-lite
     const modelsDir = path.join(tmp, 'models'); fs.mkdirSync(modelsDir)
-    const chatGguf = path.join(modelsDir, 'qwen3.8-27b-Q4_K_M.gguf')
+    const chatGguf = path.join(modelsDir, 'Qwen3.8-27B-UD-Q4_K_S.gguf')
     const embedGguf = path.join(modelsDir, 'bge-m3-Q8_0.gguf')
     fs.writeFileSync(chatGguf, 'fake-gguf')
     fs.writeFileSync(embedGguf, 'fake-embed')
@@ -575,8 +591,10 @@ test('GET /ready checks live llama-server health and llama-launcher passes -np 1
 
     const prevBin = process.env.ARISTO_LLAMA_BIN
     const prevDis = process.env.ARISTO_DISABLE_EMBEDDINGS
+    const prevEng = process.env.ARISTO_ENGINE
     process.env.ARISTO_LLAMA_BIN = fakeBin
     process.env.ARISTO_DISABLE_EMBEDDINGS = '1'
+    delete process.env.ARISTO_ENGINE
     const launched = startLlamaServers({
       llamaDir: tmp,
       modelsDir,
@@ -588,14 +606,32 @@ test('GET /ready checks live llama-server health and llama-launcher passes -np 1
     assert.strictEqual(launched.embedProc, null, 'embedProc must be skipped when ARISTO_DISABLE_EMBEDDINGS=1')
     for (let i = 0; i < 20 && !fs.existsSync(argsOut); i++) await new Promise(r => setTimeout(r, 50))
     launched.stop()
+
+    // Test ARISTO_ENGINE=qwen4-lite skips chatProc while keeping embedProc
+    process.env.ARISTO_ENGINE = 'qwen4-lite'
+    process.env.ARISTO_DISABLE_EMBEDDINGS = '0'
+    const launchedQ4 = startLlamaServers({
+      llamaDir: tmp,
+      modelsDir,
+      agentPackagePath: path.join(__dirname, '../packages/aristo-agent'),
+      chatPort: '19435',
+      embedPort: '19436',
+    })
+    assert.strictEqual(launchedQ4.chatProc, null, 'chatProc must be skipped when ARISTO_ENGINE=qwen4-lite')
+    assert.ok(launchedQ4.embedProc, 'embedProc must still spawn under ARISTO_ENGINE=qwen4-lite')
+    launchedQ4.stop()
+
     if (prevBin === undefined) delete process.env.ARISTO_LLAMA_BIN
     else process.env.ARISTO_LLAMA_BIN = prevBin
     if (prevDis === undefined) delete process.env.ARISTO_DISABLE_EMBEDDINGS
     else process.env.ARISTO_DISABLE_EMBEDDINGS = prevDis
+    if (prevEng === undefined) delete process.env.ARISTO_ENGINE
+    else process.env.ARISTO_ENGINE = prevEng
 
     const recorded = fs.readFileSync(argsOut, 'utf-8')
     assert.ok(recorded.includes('-np 1'), `expected -np 1 in llama-chat args, got: ${recorded}`)
-    assert.ok(recorded.includes('--cache-ram 2048'), `expected --cache-ram 2048 in llama-chat args, got: ${recorded}`)
+    assert.ok(recorded.includes('--cache-ram 4096'), `expected --cache-ram 4096 in llama-chat args, got: ${recorded}`)
+    assert.ok(recorded.includes('--spec-type draft-mtp,ngram-mod'), `expected --spec-type draft-mtp,ngram-mod, got: ${recorded}`)
 
     // 2. Verify GET /ready reflects live llama-server health (not stale cached true)
     const fake = createFakeLlama()

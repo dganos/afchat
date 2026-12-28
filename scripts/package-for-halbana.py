@@ -7,16 +7,14 @@ Enforces strict transfer constraints:
 
 Layout produced under OUT_DIR (default: dist/halbana/):
   batch_01/
-    qwen3.8-27b-Q4_K_M.gguf.part00   (1.90 GB)
-    qwen3.8-27b-Q4_K_M.gguf.part01   (1.90 GB)
-    ...                              (total <= 9.60 GB < 10 GB)
+    Qwen3.8-27B-UD-Q4_K_S.gguf.part00   (1.90 GB)
+    Qwen3.8-27B-UD-Q4_K_S.gguf.part01   (1.90 GB)
+    ...                                 (total <= 9.60 GB < 10 GB)
   batch_02/
-    ...
-  batch_N/
-    ...                              (last chat part + bge-m3-Q8_0.gguf + helper scripts)
-    SHA256SUMS.txt                   (SHA-256 of every part AND every reassembled .gguf)
-    reassemble.bat                   (double-click on Windows air-gapped box)
-    reassemble.ps1                   (rejoins parts, verifies SHA-256, places into resources\\models)
+    ...                                 (last chat part + bge-m3-Q8_0.gguf + helper scripts)
+    SHA256SUMS.txt                      (SHA-256 of every part AND every reassembled .gguf)
+    reassemble.bat                      (double-click on Windows air-gapped box)
+    reassemble.ps1                      (rejoins parts, verifies SHA-256, places into resources\\models)
     README-HALBANA.txt
 
 Note: Parts are raw binary slices (not nested zips) so CDR/sanitization scanners
@@ -50,7 +48,7 @@ MAX_FOLDER_BYTES = 9_600_000_000    # 9.60 GB  (< 10 GB / 10,000,000,000 B)
 HARD_FILE_LIMIT = 2_000_000_000     # 2.00 GB hard assertion
 HARD_FOLDER_LIMIT = 10_000_000_000  # 10.00 GB hard assertion
 
-DEFAULT_CHAT_URL = "https://huggingface.co/ggml-org/Qwen3.8-27B-GGUF/resolve/main/Qwen3.8-27B-Q4_K_M.gguf"
+DEFAULT_CHAT_URL = "https://huggingface.co/unsloth/Qwen3.8-27B-GGUF/resolve/main/Qwen3.8-27B-UD-Q4_K_S.gguf"
 DEFAULT_EMBED_URL = "https://huggingface.co/gpustack/bge-m3-GGUF/resolve/main/bge-m3-Q8_0.gguf"
 
 BUF_SIZE = 8 * 1024 * 1024  # 8 MiB streaming I/O buffer
@@ -269,7 +267,7 @@ def main() -> None:
     pkg = json.loads(PKG_PATH.read_text(encoding="utf-8"))
     chat_cfg = pkg.get("model") or {}
     embed_cfg = pkg.get("embed_model") or {}
-    chat_name = chat_cfg.get("file", "qwen3.8-27b-Q4_K_M.gguf")
+    chat_name = chat_cfg.get("file", "Qwen3.8-27B-UD-Q4_K_S.gguf")
     embed_name = embed_cfg.get("file", "bge-m3-Q8_0.gguf")
 
     chat_src = resolve_gguf(args.models_dir, chat_name, "qwen3.8", exclude_hint="bge-m3")
