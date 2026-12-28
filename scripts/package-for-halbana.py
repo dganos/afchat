@@ -152,7 +152,7 @@ def split_and_hash(src: Path, staging_dir: Path, max_chunk: int) -> tuple[str, l
     return full_hasher.hexdigest(), parts
 
 
-def write_reassemble_helpers(target_dir: Path, manifest: list[dict], part_hashes: list[tuple[str, str]], mode: str) -> None:
+def write_reassemble_helpers(target_dir: Path, manifest: list[dict], part_hashes: list[tuple[str, str]], mode: str, chat_label: str = "") -> None:
     # 1. SHA256SUMS.txt (full files + every part)
     lines = ["# Full reassembled model/artifact checksums:"]
     for item in manifest:
@@ -253,7 +253,10 @@ Write-Host "Then start Aristo." -ForegroundColor Cyan
     (target_dir / "reassemble.bat").write_text(bat, encoding="ascii")
 
     # 5. README-HALBANA.txt
-    label = "qwen4-35b-a3b (qwen4-lite) + bge-m3" if mode == "qwen4" else "qwen3.8-27b (legacy GGUF) + bge-m3"
+    if chat_label:
+        label = f"{chat_label} + bge-m3"
+    else:
+        label = "qwen4-35b-a3b (qwen4-lite) + bge-m3" if mode == "qwen4" else "qwen3.8-27b (legacy GGUF) + bge-m3"
     readme = (
         f"Aristo — חבילת מודלים להלבנה ({label})\r\n"
         "=============================================================\r\n\r\n"
@@ -290,6 +293,7 @@ def main() -> None:
     ap.add_argument("--max-folder-bytes", type=int, default=MAX_FOLDER_BYTES)
     ap.add_argument("--download", action="store_true", help="Download missing GGUF files (bge-m3, and chat GGUF in --mode gguf) from HF first")
     ap.add_argument("--chat-url", default=DEFAULT_CHAT_GGUF_URL)
+    ap.add_argument("--chat-file", default=None, help="Explicit chat GGUF filename in --mode gguf (e.g. gemma-4-E4B-it-Q4_K_M.gguf)")
     ap.add_argument("--embed-url", default=DEFAULT_EMBED_URL)
     args = ap.parse_args()
 
@@ -310,6 +314,7 @@ def main() -> None:
 
     # (kind, src_path, canonical_filename, target_subdir)
     sources: list[tuple[str, Path, str, str]] = []
+    chat_label = "qwen4-35b-a3b (qwen4-lite)"
 
     if args.mode == "qwen4":
         q4_dir = args.qwen4_dir
@@ -353,13 +358,15 @@ def main() -> None:
             sources.append(("dll", dll_path, dll_path.name, "dll"))
     else:
         cfg_file = chat_cfg.get("file", "")
-        chat_name = cfg_file if cfg_file.lower().endswith(".gguf") else DEFAULT_CHAT_GGUF_NAME
-        chat_src = resolve_gguf(args.models_dir, chat_name, "qwen3.8", exclude_hint="bge-m3")
+        chat_name = args.chat_file if args.chat_file else (cfg_file if cfg_file.lower().endswith(".gguf") else DEFAULT_CHAT_GGUF_NAME)
+        hint = Path(chat_name).stem if args.chat_file else "qwen3.8"
+        chat_src = resolve_gguf(args.models_dir, chat_name, hint, exclude_hint="bge-m3")
         if args.download and chat_src is None:
             chat_src = args.models_dir / chat_name
             download_resumable(args.chat_url, chat_src)
         if not chat_src:
             raise SystemExit(f"Chat model GGUF not found in {args.models_dir} (expected {chat_name}). Pass --download to fetch it.")
+        chat_label = chat_name
         sources.append(("chat", chat_src, chat_name, ""))
 
     if embed_src:
@@ -429,7 +436,7 @@ def main() -> None:
         for p, _, _ in batch:
             shutil.move(str(p), str(bdir / p.name))
         if idx == len(batches):
-            write_reassemble_helpers(bdir, manifest, part_hashes, args.mode)
+            write_reassemble_helpers(bdir, manifest, part_hashes, args.mode, chat_label=chat_label)
 
     shutil.rmtree(staging, ignore_errors=True)
 
