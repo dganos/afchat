@@ -380,8 +380,347 @@ function startLlamaServers({
   return { chatProc, embedProc, chatModelPath, embedModelPath, engineMode, stop }
 }
 
+const {
+  scanModelsCatalog,
+  pickDefaultModel,
+  ensureModelAssembled,
+  ensureEmbedAssembled,
+  serializeCatalog,
+} = require('./model-catalog')
+
+function spawnEmbedServer({ bin, embedModelPath, embedPort, embedGpuLayers, numThread, alias, onLog }) {
+  const embedArgs = [
+    '-m', embedModelPath,
+    '--host', '127.0.0.1',
+    '--port', String(embedPort),
+    '--embedding',
+    '-c', '2048',
+    '-b', '2048',
+    '-ub', '2048',
+    '-ngl', String(embedGpuLayers),
+    '--alias', alias || 'bge-m3',
+    '--no-webui',
+  ]
+  if (numThread > 0) embedArgs.push('-t', String(numThread))
+  console.log(`[llama-embed] starting ${bin} with embedding model ${embedModelPath} on 127.0.0.1:${embedPort}`)
+  return spawnServer(bin, embedArgs, 'llama-embed', onLog)
+}
+
+function waitForProcExit(proc, timeoutMs = 5000) {
+  if (!proc || proc.exitCode !== null || proc.killed) return Promise.resolve()
+  return new Promise((resolve) => {
+    let done = false
+    const finish = () => { if (!done) { done = true; clearTimeout(timer); resolve() } }
+    proc.once('exit', finish)
+    proc.once('close', finish)
+    const timer = setTimeout(finish, timeoutMs)
+  })
+}
+
+function createModelManager({
+  llamaDir,
+  modelsDir,
+  agentPackagePath,
+  engineDir = null,
+  dataDir = null,
+  chatPort = process.env.ARISTO_LLAMA_PORT || '11435',
+  embedPort = process.env.ARISTO_LLAMA_EMBED_PORT || '11436',
+  onLog = null,
+}) {
+  const binName = process.platform === 'win32' ? 'llama-server.exe' : 'llama-server'
+  const bin = process.env.ARISTO_LLAMA_BIN || path.join(llamaDir, binName)
+  const resolvedDataDir = dataDir || process.env.ARISTO_DATA_DIR || path.join(process.cwd(), '.data')
+  const assembleDir = path.join(resolvedDataDir, 'assembled-models')
+  const selectionFile = path.join(resolvedDataDir, 'selected-model.json')
+  const disableEmbeddings = /^(1|true|yes)$/i.test(String(process.env.ARISTO_DISABLE_EMBEDDINGS || '').trim())
+  const numThread = parseInt(process.env.ARISTO_NUM_THREAD, 10) || 0
+  const embedGpuLayers = process.env.ARISTO_EMBED_GPU_LAYERS || '0'
+
+  let pkg = null
+  try { pkg = loadPackage(agentPackagePath) } catch (err) {
+    console.error(`[models] could not load agent package: ${err.message}`)
+  }
+  const ctxSize = pkg?.model?.context_length || 32768
+
+  const state = {
+    catalog: { models: [], embed: null },
+    activeModel: null,
+    activeEngine: pkg?.model?.engine || 'qwen4-lite',
+    chatProc: null,
+    embedProc: null,
+    phase: 'scanning',
+    progress: 0,
+    detail: 'סורק את תיקיית המודלים…',
+    error: null,
+    switching: false,
+    stopped: false,
+    serverSpawned: false,
+  }
+
+  let initPromise = null
+  let waitResolvers = []
+
+  const notifySpawned = () => {
+    state.serverSpawned = true
+    const list = waitResolvers
+    waitResolvers = []
+    for (const r of list) r()
+  }
+
+  const readSavedModelId = () => {
+    try {
+      const d = JSON.parse(fs.readFileSync(selectionFile, 'utf-8'))
+      return typeof d?.id === 'string' ? d.id : null
+    } catch {
+      return null
+    }
+  }
+
+  const saveModelId = (id) => {
+    try {
+      fs.mkdirSync(resolvedDataDir, { recursive: true })
+      const tmp = `${selectionFile}.tmp`
+      fs.writeFileSync(tmp, JSON.stringify({ id }, null, 2) + '\n', 'utf-8')
+      fs.renameSync(tmp, selectionFile)
+    } catch (err) {
+      console.warn(`[models] could not persist selected model: ${err.message}`)
+    }
+  }
+
+  const rescan = () => {
+    state.catalog = scanModelsCatalog({
+      modelsDir,
+      engineDir,
+      llamaBin: bin,
+      assembleDir,
+    })
+    return state.catalog
+  }
+
+  const stopChat = async () => {
+    if (!state.chatProc) return
+    const p = state.chatProc
+    state.chatProc = null
+    killProcTree(p)
+    await waitForProcExit(p, 5000)
+  }
+
+  const startEmbedIfNeeded = async () => {
+    if (disableEmbeddings) {
+      console.log('[llama-embed] disabled via ARISTO_DISABLE_EMBEDDINGS')
+      return
+    }
+    if (!fs.existsSync(bin)) {
+      console.warn(`[llama-embed] WARNING: llama-server not found at ${bin}; semantic search disabled.`)
+      return
+    }
+    const embedEntry = state.catalog.embed
+    if (!embedEntry) {
+      console.warn(`[llama-embed] WARNING: bge-m3 embedding model not found in ${modelsDir}; semantic search disabled.`)
+      return
+    }
+    try {
+      const embedPath = await ensureEmbedAssembled(embedEntry, {
+        assembleDir,
+        onProgress: (pct) => {
+          if (embedEntry.sourceMode === 'split') {
+            state.phase = 'assembling'
+            state.progress = pct
+            state.detail = `מרכיב את מודל החיפוש bge-m3 (${pct}%)…`
+          }
+        },
+      })
+      if (state.stopped) return
+      process.env.ARISTO_EMBED_MODEL_PATH = embedPath
+      state.embedProc = spawnEmbedServer({
+        bin,
+        embedModelPath: embedPath,
+        embedPort,
+        embedGpuLayers,
+        numThread,
+        alias: pkg?.embed_model?.id || 'bge-m3',
+        onLog,
+      })
+    } catch (err) {
+      console.error(`[llama-embed] failed to prepare bge-m3: ${err.message}`)
+    }
+  }
+
+  const activateModel = async (modelId, { persist = true } = {}) => {
+    if (state.stopped) return { ok: false, error: 'manager stopped' }
+    rescan()
+    const target = state.catalog.models.find((m) => m.id === modelId)
+    if (!target) {
+      return { ok: false, status: 404, error: `המודל "${modelId}" לא נמצא בתיקיית המודלים.` }
+    }
+    if (!target.available) {
+      return { ok: false, status: 400, error: target.reason || `המודל "${modelId}" אינו זמין להרצה.` }
+    }
+
+    state.switching = true
+    state.serverSpawned = false
+    state.error = null
+    state.activeModel = target
+    state.activeEngine = target.engine
+
+    try {
+      await stopChat()
+      if (state.stopped) return { ok: false, error: 'manager stopped' }
+
+      if (target.sourceMode === 'split' && !target.assembled) {
+        state.phase = 'assembling'
+        state.progress = 0
+        state.detail = `מרכיב את ${target.label} מקבצי ההלבנה (0%)…`
+      }
+
+      const resolved = await ensureModelAssembled(target, {
+        assembleDir,
+        onProgress: (pct, fname) => {
+          state.phase = 'assembling'
+          state.progress = pct
+          state.detail = fname
+            ? `מרכיב את ${target.label}: ${fname} (${pct}%)…`
+            : `הרכבת ${target.label} הושלמה`
+        },
+      })
+      if (state.stopped) return { ok: false, error: 'manager stopped' }
+
+      target.assembled = true
+      state.phase = 'starting'
+      state.progress = 100
+      state.detail = `מעלה את ${target.label} לזיכרון…`
+
+      if (target.engine === 'qwen4-lite') {
+        process.env.ARISTO_MODEL_PATH = resolved.weightsPath
+        process.env.ARISTO_ENGINE = 'qwen4-lite'
+        const q4Args = buildQwen4ServerArgs({
+          modelDir: resolved.modelDir,
+          libraryPath: resolved.libraryPath,
+          weightsPath: resolved.weightsPath,
+          tablesPath: resolved.tablesPath,
+          dflash2Path: resolved.dflash2Path,
+          encoderPath: resolved.encoderPath,
+          chatPort,
+          ctxSize,
+          modelAlias: target.id,
+        })
+        console.log(`[qwen4-lite] starting ${target.pythonBin} ${q4Args.join(' ')}`)
+        state.chatProc = spawnServer(target.pythonBin, q4Args, 'qwen4-lite', onLog, {
+          cwd: target.engineDir,
+          env: buildQwen4Env(target.engineDir),
+        })
+      } else {
+        process.env.ARISTO_MODEL_PATH = resolved.ggufPath
+        process.env.ARISTO_ENGINE = 'llama'
+        const chatArgs = buildChatServerArgs({
+          chatModelPath: resolved.ggufPath,
+          chatPort,
+          ctxSize,
+          modelAlias: target.id,
+          kvType: defaultKvCacheType(),
+          numThread,
+          disableMtp: !target.supportsMtp || /^(1|true|yes)$/i.test(String(process.env.ARISTO_DISABLE_MTP || '').trim()),
+        })
+        console.log(`[llama-chat] starting ${bin} with model ${resolved.ggufPath} on 127.0.0.1:${chatPort}`)
+        state.chatProc = spawnServer(bin, chatArgs, 'llama-chat', onLog)
+      }
+
+      if (persist) saveModelId(target.id)
+      state.switching = false
+      notifySpawned()
+      return { ok: true, model: target }
+    } catch (err) {
+      state.switching = false
+      state.phase = 'error'
+      state.error = `שגיאה בטעינת ${target.label}: ${err.message}`
+      state.detail = state.error
+      notifySpawned()
+      return { ok: false, status: 500, error: state.error }
+    }
+  }
+
+  const startInitial = () => {
+    if (initPromise) return initPromise
+    initPromise = (async () => {
+      state.phase = 'scanning'
+      state.progress = 0
+      state.detail = 'סורק את תיקיית המודלים…'
+      rescan()
+      await startEmbedIfNeeded()
+      if (state.stopped) return
+
+      const chosen = pickDefaultModel(state.catalog, {
+        savedModelId: readSavedModelId(),
+        envModelId: process.env.ARISTO_MODEL_ID || null,
+        pkgModelId: pkg?.model?.id || null,
+      })
+      if (!chosen) {
+        state.phase = 'error'
+        state.error = `לא נמצאו מודלים בתיקייה ${modelsDir}. העתק תיקיות הלבנה (batch_01..) או קבצי מודל ונסה שוב.`
+        state.detail = state.error
+        notifySpawned()
+        return
+      }
+      if (!chosen.available) {
+        state.activeModel = chosen
+        state.activeEngine = chosen.engine
+        state.phase = 'error'
+        state.error = chosen.reason || `המודל "${chosen.label}" אינו זמין להרצה.`
+        state.detail = state.error
+        notifySpawned()
+        return
+      }
+      await activateModel(chosen.id, { persist: false })
+    })()
+    return initPromise
+  }
+
+  const waitUntilSpawned = () => {
+    if (state.serverSpawned) return Promise.resolve()
+    return new Promise((resolve) => { waitResolvers.push(resolve) })
+  }
+
+  const getStatus = ({ doRescan = false } = {}) => {
+    if (doRescan) rescan()
+    const ser = serializeCatalog(state.catalog)
+    return {
+      activeModelId: state.activeModel?.id || null,
+      modelLabel: state.activeModel?.label || null,
+      engine: state.activeEngine,
+      switching: state.switching,
+      phase: state.phase,
+      progress: state.progress,
+      detail: state.detail,
+      error: state.error,
+      models: ser.models,
+      embed: ser.embed,
+    }
+  }
+
+  const stop = () => {
+    state.stopped = true
+    if (state.chatProc) { killProcTree(state.chatProc); state.chatProc = null }
+    if (state.embedProc) { killProcTree(state.embedProc); state.embedProc = null }
+    notifySpawned()
+  }
+
+  return {
+    startInitial,
+    activateModel,
+    waitUntilSpawned,
+    rescan,
+    getStatus,
+    stop,
+    get activeModelId() { return state.activeModel?.id || null },
+    get activeEngine() { return state.activeEngine },
+    get activeModelLabel() { return state.activeModel?.label || null },
+    get switching() { return state.switching },
+  }
+}
+
 module.exports = {
   startLlamaServers,
+  createModelManager,
   buildChatServerArgs,
   buildQwen4ServerArgs,
   resolveQwen4Artifacts,

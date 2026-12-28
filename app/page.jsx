@@ -18,6 +18,7 @@ import { MemoryMeter } from '@/components/memory-meter'
 import { SettingsPanel } from '@/components/settings-panel'
 import { ThemeToggle } from '@/components/theme-toggle'
 import { ContextMeter } from '@/components/context-meter'
+import { ModelSelector } from '@/components/model-selector'
 import { ScoreRow } from '@/components/score-row'
 import { LearningApp } from '@/components/learning/learning-app'
 import { SessionSidebar, loadSessions, saveSessions, newSessionId, sessionTitle } from '@/components/session-sidebar'
@@ -128,20 +129,41 @@ function ChatPage() {
     bottomRef.current?.scrollIntoView({ behavior: 'smooth' })
   }, [messages, status])
 
-  // Model warm-up gate: the API loads the model into memory at startup; poll until
-  // it's ready so we can show a loader and block input — the first question is then
-  // fast (no cold model load mid-chat).
+  // Model warm-up gate: the API discovers, reassembles split halbana bundles, and
+  // loads the model at startup (or on live switch); poll /ready until ready.
   const [modelReady, setModelReady] = useState(false)
   const [modelError, setModelError] = useState(null)
-  // Model name reported by /ready — shown on the loading and welcome screens.
   const [startupModel, setStartupModel] = useState(null)
+  const [startupLabel, setStartupLabel] = useState(null)
+  const [startupPhase, setStartupPhase] = useState('scanning')
+  const [startupProgress, setStartupProgress] = useState(0)
+  const [startupDetail, setStartupDetail] = useState('')
+  const [pollSeq, setPollSeq] = useState(0)
+
+  const handleModelSwitch = useCallback((model) => {
+    setModelReady(false)
+    setModelError(null)
+    if (model?.id) setStartupModel(model.id)
+    if (model?.label) setStartupLabel(model.label)
+    setStartupPhase('switching')
+    setStartupProgress(0)
+    setStartupDetail(model?.label ? `עובר אל ${model.label}…` : 'מחליף מודל…')
+    setPollSeq((n) => n + 1)
+  }, [])
+
   useEffect(() => {
     let stopped = false
     const poll = async () => {
       try {
         const r = await fetch('http://localhost:3001/ready')
         const data = await r.json()
-        if (data.model && !stopped) setStartupModel(data.model)
+        if (!stopped) {
+          if (data.model) setStartupModel(data.model)
+          if (data.modelLabel) setStartupLabel(data.modelLabel)
+          if (data.phase) setStartupPhase(data.phase)
+          if (typeof data.progress === 'number') setStartupProgress(data.progress)
+          if (typeof data.detail === 'string') setStartupDetail(data.detail)
+        }
         if (data.ready) { if (!stopped) { setModelReady(true); setModelError(null) }; return }
         if (data.error && !stopped) setModelError(data.error)  // surface warm-up failure (e.g. low memory)
       } catch { /* API not up yet */ }
@@ -149,7 +171,7 @@ function ChatPage() {
     }
     poll()
     return () => { stopped = true }
-  }, [])
+  }, [pollSeq])
 
   // Persist how long each answer took: time from when generation starts until it
   // finishes, keyed by the assistant message id. Shown above that answer's bubble
@@ -312,6 +334,12 @@ function ChatPage() {
       <header dir="ltr" className="flex items-center gap-2.5 px-4 py-2 border-b border-border bg-canvas">
         <img src="./aristo-logo.png" alt="Aristo" className="h-20 w-auto select-none" draggable="false" />
         <div className="ms-auto flex items-center gap-1">
+          <ModelSelector
+            disabled={isBusy}
+            activeModelId={startupModel}
+            ready={modelReady}
+            onModelSwitch={handleModelSwitch}
+          />
           <ContextMeter messages={effectiveContext} onCompact={compactContext} compacting={compacting} />
           <MemoryMeter />
           <button
@@ -344,7 +372,7 @@ function ChatPage() {
       {/* Messages */}
       <Conversation className="flex-1">
         <ConversationContent>
-          {/* Warming up the model at startup — block with a loader until ready */}
+          {/* Warming up / auto-assembling the model — block with a loader until ready */}
           {!modelReady && (
             <div className="flex flex-col items-center justify-center h-[60vh] gap-4">
               {modelError ? (
@@ -355,13 +383,28 @@ function ChatPage() {
               ) : (
                 <>
                   <HelicopterLoader className="h-16 w-16 text-muted-foreground" />
-                  <p className="text-lg font-medium text-foreground" dir="rtl">טוען את המודל…</p>
-                  {startupModel && (
+                  <p className="text-lg font-medium text-foreground" dir="rtl">
+                    {startupPhase === 'assembling' ? 'מרכיב קבצי מודל מההלבנה…' : startupPhase === 'scanning' ? 'סורק מודלים זמינים…' : 'טוען את המודל…'}
+                  </p>
+                  {(startupLabel || startupModel) && (
                     <p className="text-base font-medium text-foreground" dir="ltr">
-                      <bdi>{startupModel}</bdi>
+                      <bdi>{startupLabel || startupModel}</bdi>
                     </p>
                   )}
-                  <p className="text-sm text-muted-foreground">רגע אחד — מחמם את המודל בזיכרון (קורה פעם אחת בהפעלה)</p>
+                  {startupPhase === 'assembling' && (
+                    <div className="w-72 flex flex-col gap-1.5" dir="ltr">
+                      <div className="h-2 w-full rounded-full bg-surface-2 overflow-hidden">
+                        <div
+                          className="h-full bg-primary transition-all duration-300"
+                          style={{ width: `${Math.max(2, Math.min(100, startupProgress))}%` }}
+                        />
+                      </div>
+                      <p className="text-[11px] font-mono text-muted-foreground text-center">{startupProgress}%</p>
+                    </div>
+                  )}
+                  <p className="text-sm text-muted-foreground text-center max-w-md" dir="rtl">
+                    {startupDetail || 'רגע אחד — מחמם את המודל בזיכרון (קורה פעם אחת בהפעלה)'}
+                  </p>
                 </>
               )}
             </div>
@@ -378,11 +421,11 @@ function ChatPage() {
               />
               <p className="text-lg font-medium text-foreground">שאל אותי כל דבר על המסמכים שלך</p>
               <p className="text-sm text-muted-foreground">אחפש ואקרא בהם כדי למצוא את התשובה</p>
-              {startupModel && (
+              {(startupLabel || startupModel) && (
                 <div className="flex flex-col items-center gap-1 mt-2">
                   <p className="text-xs text-muted-foreground" dir="rtl">עלה עם המודל:</p>
                   <p className="text-sm font-medium text-foreground" dir="ltr">
-                    <bdi>{startupModel}</bdi>
+                    <bdi>{startupLabel || startupModel}</bdi>
                   </p>
                 </div>
               )}

@@ -1,7 +1,7 @@
 const { app, BrowserWindow } = require('electron')
 const path = require('path')
 const fs = require('fs')
-const { startLlamaServers } = require('./api/llama-launcher')
+const { createModelManager } = require('./api/llama-launcher')
 
 let llamaServers = null
 let mainWindow = null
@@ -46,17 +46,12 @@ app.whenReady().then(async () => {
   )
   const agentPkg = process.env.AGENT_PACKAGE || path.join(__dirname, 'packages', 'aristo-agent')
 
-  llamaServers = startLlamaServers({
-    llamaDir,
-    modelsDir,
-    agentPackagePath: agentPkg,
-    engineDir,
-    chatPort: LLAMA_PORT,
-    embedPort: LLAMA_EMBED_PORT,
-    onLog: sendLog,
-  })
+  // Writable dir for user edits (e.g. the system-prompt override, selected model,
+  // and reassembled split-model cache) — userData is writable in both dev and packaged builds.
+  const dataDir = process.env.ARISTO_DATA_DIR || app.getPath('userData')
+  process.env.ARISTO_DATA_DIR = dataDir
 
-  // Pass paths + private llama-server ports to the API server via env.
+  // Pass paths + private server ports to the API server via env.
   process.env.DOCS_PATH = getResourcePath('documents')
   // The installer ships NO documents (the user adds their own), so create the
   // folder on first launch — uploads and the folder tools need it to exist.
@@ -64,11 +59,20 @@ app.whenReady().then(async () => {
   process.env.ARISTO_MODELS_DIR = modelsDir
   process.env.ARISTO_LLAMA_PORT = LLAMA_PORT
   process.env.ARISTO_LLAMA_EMBED_PORT = LLAMA_EMBED_PORT
-  if (llamaServers.chatModelPath) process.env.ARISTO_MODEL_PATH = llamaServers.chatModelPath
-  if (llamaServers.embedModelPath) process.env.ARISTO_EMBED_MODEL_PATH = llamaServers.embedModelPath
-  // Writable dir for user edits (e.g. the system-prompt override) — userData is
-  // writable in both dev and packaged builds (the bundled resources are not).
-  process.env.ARISTO_DATA_DIR = app.getPath('userData')
+
+  llamaServers = createModelManager({
+    llamaDir,
+    modelsDir,
+    agentPackagePath: agentPkg,
+    engineDir,
+    dataDir,
+    chatPort: LLAMA_PORT,
+    embedPort: LLAMA_EMBED_PORT,
+    onLog: sendLog,
+  })
+  global.__aristoModelManager = llamaServers
+  // Non-blocking: window + API open right away showing live discovery / assembly progress.
+  llamaServers.startInitial()
 
   // Intercept console to capture API logs
   const origLog = console.log

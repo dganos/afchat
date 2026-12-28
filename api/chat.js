@@ -62,17 +62,24 @@ const AGENT = (() => {
   }
 })()
 
-// Single chat model pinned by the agent package (qwen4-35b-a3b via qwen4-lite by default).
-const currentModel = AGENT?.model?.id || null
+// Single chat model pinned by the agent package or dynamically selected by modelManager.
+const modelManager = global.__aristoModelManager || null
+let currentModel = modelManager?.activeModelId || AGENT?.model?.id || null
 // Flips true once the chat server has loaded the model and primed the system prefix,
 // so the UI shows a boot loader and blocks input until the first question is fast.
 let modelReady = false
 // Set to a human-readable reason when startup/warm-up fails so the UI surfaces it.
 let modelError = null
+let warmUpGen = 0
+let activeChatRequests = 0
+
+function activeEngineName() {
+  return String(modelManager?.activeEngine || process.env.ARISTO_ENGINE || AGENT?.model?.engine || '').trim().toLowerCase()
+}
 
 function memoryHint() {
   try {
-    const engine = String(process.env.ARISTO_ENGINE || AGENT?.model?.engine || '').trim().toLowerCase()
+    const engine = activeEngineName()
     // qwen4-lite loads .q4w directly into GPU VRAM and streams .q4t rows on demand (~0 Host RAM).
     if (engine === 'qwen4-lite' || engine === 'qwen4') return null
     const modelBytes = ggufTotalSize(process.env.ARISTO_MODEL_PATH)
@@ -953,25 +960,142 @@ const server = http.createServer(async (req, res) => {
     return
   }
 
-  // Warm-up status — verifies live llama-server /health once warm-up completed so
-  // a crashed/restarting llama-server never reports stale ready: true.
+  // Warm-up status — verifies live chat server /health once warm-up completed so
+  // a crashed/restarting server never reports stale ready: true.
   if (req.method === 'GET' && req.url === '/ready') {
-    let ready = modelReady
-    let err = modelError
+    const mStatus = modelManager ? modelManager.getStatus() : null
+    if (mStatus?.activeModelId) currentModel = mStatus.activeModelId
+    let ready = modelReady && !mStatus?.switching
+    let err = mStatus?.error || modelError
     if (ready) {
       try {
         const h = await fetch(`${LLAMA_BASE}/health`, { signal: AbortSignal.timeout(2000) })
         if (!h.ok) {
           ready = false
-          err = `llama-server /health returned ${h.status}`
+          err = `chat server /health returned ${h.status}`
         }
       } catch (e) {
         ready = false
-        err = `llama-server unreachable: ${e?.message || e}`
+        err = `chat server unreachable: ${e?.message || e}`
       }
     }
+    const phase = ready ? 'ready' : (err ? 'error' : (mStatus?.phase || 'starting'))
     res.writeHead(200, { 'Content-Type': 'application/json' })
-    res.end(JSON.stringify({ ready, model: currentModel, error: err }))
+    res.end(JSON.stringify({
+      ready,
+      model: currentModel,
+      modelLabel: mStatus?.modelLabel || currentModel,
+      engine: mStatus?.engine || activeEngineName(),
+      phase,
+      progress: mStatus?.progress ?? (ready ? 100 : 0),
+      detail: mStatus?.detail || '',
+      error: err,
+    }))
+    return
+  }
+
+  // List auto-detected models in resources/models/ (including split halbana bundles)
+  if (req.method === 'GET' && (req.url === '/models' || req.url.startsWith('/models?'))) {
+    const urlObj = new URL(req.url, 'http://localhost')
+    const doRescan = urlObj.searchParams.get('rescan') === '1'
+    if (modelManager) {
+      const st = modelManager.getStatus({ doRescan })
+      res.writeHead(200, { 'Content-Type': 'application/json' })
+      res.end(JSON.stringify({ ...st, ready: modelReady && !st.switching }))
+    } else {
+      res.writeHead(200, { 'Content-Type': 'application/json' })
+      res.end(JSON.stringify({
+        activeModelId: currentModel,
+        modelLabel: currentModel,
+        engine: activeEngineName(),
+        switching: false,
+        ready: modelReady,
+        phase: modelReady ? 'ready' : (modelError ? 'error' : 'starting'),
+        progress: modelReady ? 100 : 0,
+        detail: '',
+        error: modelError,
+        models: currentModel ? [{
+          id: currentModel,
+          label: currentModel,
+          engine: activeEngineName(),
+          sourceMode: 'assembled',
+          assembled: true,
+          available: true,
+          reason: null,
+          totalBytes: 0,
+          partCount: 1,
+        }] : [],
+        embed: null,
+      }))
+    }
+    return
+  }
+
+  // Switch active model live (re-assembles split halbana files if needed, then warms up)
+  if (req.method === 'POST' && req.url === '/models/select') {
+    if (!modelManager) {
+      res.writeHead(400, { 'Content-Type': 'application/json' })
+      res.end(JSON.stringify({ error: 'החלפת מודל אינה זמינה במצב שרת חיצוני.' }))
+      return
+    }
+    if (activeChatRequests > 0) {
+      res.writeHead(409, { 'Content-Type': 'application/json' })
+      res.end(JSON.stringify({ error: 'לא ניתן להחליף מודל בזמן יצירת תשובה. עצור את השיחה ונסה שוב.' }))
+      return
+    }
+    if (modelManager.switching) {
+      res.writeHead(409, { 'Content-Type': 'application/json' })
+      res.end(JSON.stringify({ error: 'החלפת מודל כבר מתבצעת.' }))
+      return
+    }
+    let body
+    try {
+      body = await new Promise((resolve, reject) => {
+        let data = ''
+        req.on('data', chunk => { data += chunk })
+        req.on('end', () => { try { resolve(JSON.parse(data || '{}')) } catch (e) { reject(e) } })
+      })
+    } catch (e) {
+      res.writeHead(400, { 'Content-Type': 'application/json' })
+      res.end(JSON.stringify({ error: `Bad request: ${e.message}` }))
+      return
+    }
+    const targetId = String(body?.id || '').trim()
+    if (!targetId) {
+      res.writeHead(400, { 'Content-Type': 'application/json' })
+      res.end(JSON.stringify({ error: 'Missing model id' }))
+      return
+    }
+    const status = modelManager.getStatus({ doRescan: true })
+    const found = status.models.find((m) => m.id === targetId)
+    if (!found) {
+      res.writeHead(404, { 'Content-Type': 'application/json' })
+      res.end(JSON.stringify({ error: `המודל "${targetId}" לא נמצא בתיקיית המודלים.` }))
+      return
+    }
+    if (!found.available) {
+      res.writeHead(400, { 'Content-Type': 'application/json' })
+      res.end(JSON.stringify({ error: found.reason || `המודל "${targetId}" אינו זמין להרצה.` }))
+      return
+    }
+
+    const gen = ++warmUpGen
+    modelReady = false
+    modelError = null
+    currentModel = targetId
+    ;(async () => {
+      const act = await modelManager.activateModel(targetId, { persist: true })
+      if (gen !== warmUpGen) return
+      if (!act.ok) {
+        modelError = act.error || `שגיאה בטעינת ${targetId}`
+        return
+      }
+      currentModel = act.model.id
+      await warmUpModel(gen)
+    })()
+
+    res.writeHead(200, { 'Content-Type': 'application/json' })
+    res.end(JSON.stringify({ ok: true, model: targetId, switching: true }))
     return
   }
 
@@ -1187,12 +1311,15 @@ const server = http.createServer(async (req, res) => {
         return msg
       },
       execute: async (writer) => {
+        activeChatRequests++
         try {
           await streamChatResponse({ writer, systemPrompt, uiMessages: body.messages, signal: ac.signal, annotations: [{ prompt_version: promptVersion, model: currentModel }] })
         } catch (e) {
           if (ac.signal.aborted) return  // client stopped — end the stream quietly
           console.error('[api] chat stream error:', e?.message, '| cause:', e?.cause?.message || e?.cause || '(none)')
           throw e                        // real failure → onError emits it to the UI
+        } finally {
+          activeChatRequests = Math.max(0, activeChatRequests - 1)
         }
       },
     })
@@ -1373,14 +1500,28 @@ server.listen(Number(process.env.ARISTO_API_PORT ?? 3001), () => {
   warmUpModel()
 })
 
-// Warm-up: wait for the local chat server (qwen4-lite by default) to finish loading (/health -> 200),
+// Warm-up: wait for the local chat server (auto-selected by modelManager) to finish loading (/health -> 200),
 // then prime the system+tools prompt prefix so the user's FIRST question is fast.
-async function warmUpModel() {
+async function warmUpModel(gen = ++warmUpGen) {
   const sleep = (ms) => new Promise(res => setTimeout(res, ms))
   try {
-    if (!AGENT || !currentModel) {
-      modelError = agentLoadError || 'Agent package not loaded.'
+    if (!AGENT) {
+      if (gen === warmUpGen) modelError = agentLoadError || 'Agent package not loaded.'
       console.warn('[api] warm-up skipped: no agent package')
+      return
+    }
+    if (modelManager) {
+      await modelManager.waitUntilSpawned()
+      if (gen !== warmUpGen) return
+      const st = modelManager.getStatus()
+      if (st.activeModelId) currentModel = st.activeModelId
+      if (st.error) {
+        modelError = st.error
+        return
+      }
+    }
+    if (!currentModel) {
+      if (gen === warmUpGen) modelError = 'לא נמצאו מודלים בתיקיית המודלים.'
       return
     }
     const t0 = Date.now()
@@ -1388,14 +1529,16 @@ async function warmUpModel() {
     //    Both qwen4-lite and llama-server return 503 while loading weights into RAM/VRAM.
     let up = false
     for (let i = 0; i < 300 && !up; i++) {
+      if (gen !== warmUpGen) return
       try {
         const h = await fetch(`${LLAMA_BASE}/health`)
         if (h.ok) { up = true; break }
       } catch { /* not listening yet */ }
       await sleep(1000)
     }
+    if (gen !== warmUpGen) return
     if (!up) {
-      const engine = String(process.env.ARISTO_ENGINE || AGENT?.model?.engine || '').trim().toLowerCase()
+      const engine = activeEngineName()
       if (engine === 'qwen4-lite' || engine === 'qwen4') {
         modelError = `qwen4-lite did not become ready. Ensure tiles-v1-lite-20g.q4w, tiles-v1.q4t, and tokenizer files are in resources/models/qwen4, q4gpu.dll (Windows) / libq4gpu.so (Linux) is built, and Python packages (fastapi, uvicorn, tiktoken, numpy) are installed.`
       } else {
@@ -1406,7 +1549,7 @@ async function warmUpModel() {
     }
 
     // 2) One warm-up generation through the SAME path as a real chat (system
-    // prompt + tool schemas) so llama-server prefills and caches that fixed prefix.
+    // prompt + tool schemas) so the server prefills and caches that fixed prefix.
     const tools = buildTools()
     const r = await fetch(`${LLAMA_BASE}/v1/chat/completions`, {
       method: 'POST',
@@ -1421,6 +1564,7 @@ async function warmUpModel() {
         ...thinkingKwargs(),
       }),
     })
+    if (gen !== warmUpGen) return
     if (r.ok) {
       modelReady = true
       modelError = null
