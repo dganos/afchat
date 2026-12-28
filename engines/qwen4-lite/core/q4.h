@@ -14,7 +14,13 @@
 #include <stdint.h>
 
 #if defined(_WIN32)
-#  define Q4_API
+#  if defined(Q4_BUILD_DLL)
+#    define Q4_API __declspec(dllexport)
+#  elif defined(Q4_USE_DLL)
+#    define Q4_API __declspec(dllimport)
+#  else
+#    define Q4_API
+#  endif
 #elif defined(Q4_BUILD)
 #  define Q4_API __attribute__((visibility("default")))
 #else

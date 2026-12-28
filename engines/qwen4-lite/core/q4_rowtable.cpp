@@ -6,8 +6,14 @@
 #include <cstring>
 #include <vector>
 
-#include <fcntl.h>
-#include <unistd.h>
+#if defined(_WIN32)
+#  if defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
+#    include <xmmintrin.h>
+#  endif
+#else
+#  include <fcntl.h>
+#  include <unistd.h>
+#endif
 
 #include "q4_tensor.h"
 
@@ -70,17 +76,8 @@ void decode_record(const Layout &l, const uint8_t *rec, float *out) {
     }
 }
 
-bool pread_exact(int fd, uint8_t *buf, size_t n, uint64_t off, RowIoStats *stats) {
-    size_t done = 0;
-    while (done < n) {
-        ssize_t r = ::pread(fd, buf + done, n - done, static_cast<off_t>(off + done));
-        if (r < 0) {
-            if (errno == EINTR) continue;
-            return false;
-        }
-        if (r == 0) return false;
-        done += static_cast<size_t>(r);
-    }
+bool pread_exact(const File &file, uint8_t *buf, size_t n, uint64_t off, RowIoStats *stats) {
+    if (!file.read_at(off, buf, n)) return false;
     if (stats) {
         stats->reads.fetch_add(1, std::memory_order_relaxed);
         stats->bytes.fetch_add(n, std::memory_order_relaxed);
@@ -90,8 +87,8 @@ bool pread_exact(int fd, uint8_t *buf, size_t n, uint64_t off, RowIoStats *stats
 
 class PreadSource final : public RowSource {
 public:
-    PreadSource(int fd, const Layout &l, std::string name, RowIoStats *stats)
-        : fd_(fd), l_(l), name_(std::move(name)), stats_(stats) {
+    PreadSource(const File *file, const Layout &l, std::string name, RowIoStats *stats)
+        : file_(file), l_(l), name_(std::move(name)), stats_(stats) {
         n_rows = l.n_rows;
         dim = l.dim;
     }
@@ -108,7 +105,7 @@ public:
                 return false;
             }
             const uint64_t off = l_.offset + static_cast<uint64_t>(rows[i]) * l_.row_bytes;
-            if (!pread_exact(fd_, rec.data(), static_cast<size_t>(l_.row_bytes), off, stats_)) {
+            if (!pread_exact(*file_, rec.data(), static_cast<size_t>(l_.row_bytes), off, stats_)) {
                 err = name_ + ": cannot read row " + std::to_string(rows[i]);
                 return false;
             }
@@ -117,10 +114,10 @@ public:
         return true;
     }
     void will_need(const int64_t *rows, int n) const override {
-#if defined(POSIX_FADV_WILLNEED)
+#if !defined(_WIN32) && defined(POSIX_FADV_WILLNEED)
         for (int i = 0; i < n; ++i)
             if (rows[i] >= 0 && rows[i] < l_.n_rows)
-                (void)::posix_fadvise(fd_, static_cast<off_t>(l_.offset + static_cast<uint64_t>(rows[i]) * l_.row_bytes),
+                (void)::posix_fadvise(file_->fd(), static_cast<off_t>(l_.offset + static_cast<uint64_t>(rows[i]) * l_.row_bytes),
                                       static_cast<off_t>(l_.row_bytes), POSIX_FADV_WILLNEED);
 #else
         (void)rows;
@@ -129,7 +126,7 @@ public:
     }
 
 private:
-    int fd_;
+    const File *file_;
     Layout l_;
     std::string name_;
     RowIoStats *stats_;
@@ -197,6 +194,8 @@ public:
             if (rows[i] >= 0 && rows[i] < l_.n_rows) {
 #if defined(__GNUC__) || defined(__clang__)
                 __builtin_prefetch(base_ + static_cast<uint64_t>(rows[i]) * l_.row_bytes, 0, 1);
+#elif defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
+                _mm_prefetch(reinterpret_cast<const char *>(base_ + static_cast<uint64_t>(rows[i]) * l_.row_bytes), _MM_HINT_T0);
 #endif
             }
         }
@@ -228,7 +227,7 @@ int env_tristate(const char *name) {
 bool mmap_tables_enabled() {
     const int tri = env_tristate("Q4_MMAP_TABLES");
     if (tri >= 0) return tri == 1;
-#if defined(__linux__) && (defined(__x86_64__) || defined(_M_X64))
+#if (defined(__linux__) || defined(_WIN32)) && (defined(__x86_64__) || defined(_M_X64))
     const int64_t avail = host_mem_available_bytes();
     return avail >= int64_t(48) * 1000 * 1000 * 1000;
 #else
@@ -247,7 +246,7 @@ std::unique_ptr<RowSource> make_pread_only_source(const File &file, const Tensor
         err = e.name + ": row table lies outside the file";
         return nullptr;
     }
-    return std::unique_ptr<RowSource>(new PreadSource(file.fd(), l, e.name, stats));
+    return std::unique_ptr<RowSource>(new PreadSource(&file, l, e.name, stats));
 }
 
 std::unique_ptr<RowSource> make_mmap_source(const File &file, const TensorEntry &e, RowIoStats *stats, std::string &err,
@@ -279,7 +278,7 @@ std::unique_ptr<RowSource> make_memory_source(const File &file, const TensorEntr
     const size_t step = size_t(1) << 26;
     for (size_t pos = 0; pos < data.size(); pos += step) {
         const size_t n = data.size() - pos < step ? data.size() - pos : step;
-        if (!pread_exact(file.fd(), data.data() + pos, n, e.data_offset + pos, stats)) {
+        if (!pread_exact(file, data.data() + pos, n, e.data_offset + pos, stats)) {
             err = e.name + ": cannot read the table";
             return nullptr;
         }

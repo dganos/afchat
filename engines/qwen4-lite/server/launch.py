@@ -2,10 +2,13 @@
 from __future__ import annotations
 
 import argparse
+import ctypes
 import logging
+import os
 import signal
 import sys
 import threading
+from pathlib import Path
 from typing import Callable, Sequence
 
 from .api import Server, build_app
@@ -39,22 +42,20 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
                     help="TESTS ONLY: render prompts with the stand-in of this package in place of the "
                          "official encoder")
     ap.add_argument("--engine", choices=("q4", "fake"), default="q4",
-                    help="q4: the model core (libq4.so) or the GPU engine (libq4gpu.so). fake: pseudo-random logits, "
+                    help="q4: the model core (libq4.so) or the GPU engine (libq4gpu.so / q4gpu.dll). fake: pseudo-random logits, "
                          "for trying the server")
-    ap.add_argument("--library", default=None, help="path of libq4.so or libq4gpu.so (engine q4)")
+    ap.add_argument("--library", default=None, help="path of libq4.so, libq4gpu.so, or q4gpu.dll (engine q4)")
     ap.add_argument("--weights", default=None, help="weights file made by convert/q4convert.py (engine q4)")
     ap.add_argument("--tables", default=None, help="row-table file made by convert/q4convert.py (engine q4)")
     ap.add_argument("--slots", type=int, default=None,
-                    help="number of slots (default 5; 1 with the GPU engine libq4gpu.so)")
+                    help="number of slots (default 5; 1 with the GPU engine)")
     ap.add_argument("--ctx", type=int, default=16384, help="tokens of context for each slot (default 16384)")
     ap.add_argument("--snapshots", type=int, default=4,
                     help="with --snapshot-mem 0: state snapshots that the engine keeps for each slot, for prefix reuse "
                          "(default 4)")
-    ap.add_argument("--snapshot-mem", type=int, default=2048,
-                    help="MiB for the engine's snapshot tree: snapshots of every prompt, shared by the slots, so "
-                         "prompts of several kinds that take turns on a slot each reuse their own longest prefix. The "
-                         "least recently used go first. GPU engine on the real model: about 66 MB per snapshot plus "
-                         "21 KB per token of its rows. 0: the old per-slot snapshots (--snapshots) (default 2048)")
+    ap.add_argument("--snapshot-mem", type=int, default=None,
+                    help="MiB for the engine's snapshot tree (default: 1024 on <=36 GiB RAM hosts, else 2048). "
+                         "0: the old per-slot snapshots (--snapshots)")
     ap.add_argument("--snapshot-every", type=int, default=128,
                     help="with the snapshot tree: a snapshot every this many prompt tokens (a multiple of 8), besides "
                          "the end of the system turns, the start of the last user turn and the end of the prompt "
@@ -135,9 +136,70 @@ def check_draft_options(args: argparse.Namespace, gpu: bool) -> None:
         raise StartError("--draft-block must be 0 or 2..8")
 
 
+def host_total_ram_bytes() -> int | None:
+    """Total physical host RAM in bytes, or None if unavailable."""
+    if os.name == "nt":
+        class _MemStatusEx(ctypes.Structure):
+            _fields_ = [
+                ("dwLength", ctypes.c_uint32),
+                ("dwMemoryLoad", ctypes.c_uint32),
+                ("ullTotalPhys", ctypes.c_uint64),
+                ("ullAvailPhys", ctypes.c_uint64),
+                ("ullTotalPageFile", ctypes.c_uint64),
+                ("ullAvailPageFile", ctypes.c_uint64),
+                ("ullTotalVirtual", ctypes.c_uint64),
+                ("ullAvailVirtual", ctypes.c_uint64),
+                ("ullAvailExtendedVirtual", ctypes.c_uint64),
+            ]
+        st = _MemStatusEx()
+        st.dwLength = ctypes.sizeof(_MemStatusEx)
+        if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(st)):
+            return int(st.ullTotalPhys)
+        return None
+    try:
+        return int(os.sysconf("SC_PAGE_SIZE")) * int(os.sysconf("SC_PHYS_PAGES"))
+    except (OSError, ValueError, AttributeError):
+        return None
+
+
+def resolve_snapshot_mem(args: argparse.Namespace) -> int:
+    """Default --snapshot-mem: 1024 MiB on <=36 GiB RAM hosts, else 2048 MiB."""
+    val = getattr(args, "snapshot_mem", None)
+    if val is not None:
+        return int(val)
+    total = host_total_ram_bytes()
+    if total is not None and total <= 36 * (1 << 30):
+        args.snapshot_mem = 1024
+        log.info("host RAM %.1f GiB <= 36 GiB: defaulting --snapshot-mem to 1024 MiB", total / (1 << 30))
+        return 1024
+    args.snapshot_mem = 2048
+    return 2048
+
+
+def resolve_library(args: argparse.Namespace) -> None:
+    """Resolve --library path (auto-detecting local build-win/q4gpu.dll or build-device/libq4gpu.so if omitted)."""
+    if getattr(args, "engine", "q4") != "q4":
+        return
+    engine_root = Path(__file__).resolve().parent.parent
+    lib = getattr(args, "library", None)
+    if lib:
+        from .q4_engine import resolve_library_path
+        args.library = resolve_library_path(lib)
+        return
+    candidates = (
+        [engine_root / "board" / "build-win" / "q4gpu.dll", engine_root / "build" / "q4.dll"]
+        if os.name == "nt"
+        else [engine_root / "board" / "build-device" / "libq4gpu.so", engine_root / "build" / "libq4.so"]
+    )
+    for cand in candidates:
+        if cand.is_file():
+            args.library = str(cand)
+            return
+
+
 def snapshot_mem(args: argparse.Namespace) -> int:
     """Bytes of the snapshot tree (0: none)."""
-    return max(0, getattr(args, "snapshot_mem", 0)) << 20
+    return max(0, resolve_snapshot_mem(args)) << 20
 
 
 def engine_factory(args: argparse.Namespace, n_vocab: int) -> Callable[[], Engine]:
@@ -148,6 +210,7 @@ def engine_factory(args: argparse.Namespace, n_vocab: int) -> Callable[[], Engin
             return FakeEngine(n_vocab, n_ctx=args.ctx, n_slots=args.slots, max_marks=args.snapshots,
                               snapshot_mem=snapshot_mem(args), snapshot_exact=not getattr(args, "reuse_generated", False))
         return make_fake
+    resolve_library(args)
     missing = [name for name in ("library", "weights", "tables") if not getattr(args, name)]
     if missing:
         raise StartError("engine q4 needs " + ", ".join(f"--{name}" for name in missing))
@@ -190,6 +253,7 @@ def resolve_slots(args: argparse.Namespace) -> None:
 
 def build_server(args: argparse.Namespace) -> Server:
     """Everything the HTTP application needs. The engine is loaded later, by the scheduler's thread."""
+    resolve_library(args)
     resolve_slots(args)
     if args.slots < 1 or args.ctx < 16:
         raise StartError("--slots must be at least 1 and --ctx at least 16")
@@ -198,7 +262,7 @@ def build_server(args: argparse.Namespace) -> Server:
         from .q4_engine import is_gpu_library
         gpu = is_gpu_library(args.library)
     check_draft_options(args, gpu)
-    if getattr(args, "snapshot_mem", 0) < 0:
+    if resolve_snapshot_mem(args) < 0:
         raise StartError("--snapshot-mem must be at least 0")
     every = getattr(args, "snapshot_every", 128)
     if every < 0 or every % 8:

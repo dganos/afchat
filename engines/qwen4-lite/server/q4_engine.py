@@ -146,9 +146,56 @@ DRAFT_STAT_NAMES = (
 """The counters of q4gpu_draft_stats, in its order (gpu/q4g_capi.cpp ST_*)."""
 
 
+_DLL_DIR_HANDLES: list = []
+
+
+def resolve_library_path(path: str | None) -> str | None:
+    """Resolve `libq4.so` / `libq4gpu.so` / `q4gpu.dll`, handling Windows DLL names and directories."""
+    if not path:
+        return path
+    if os.name == "nt":
+        if os.path.isdir(path):
+            for name in ("q4gpu.dll", "q4.dll"):
+                cand = os.path.join(path, name)
+                if os.path.isfile(cand):
+                    return cand
+        if not os.path.exists(path) and path.endswith(("libq4gpu.so", "libq4.so")):
+            dll_name = "q4gpu.dll" if path.endswith("libq4gpu.so") else "q4.dll"
+            cand = os.path.join(os.path.dirname(path), dll_name)
+            if os.path.isfile(cand):
+                return cand
+    return path
+
+
+def _register_win_dll_dirs(lib_path: str) -> None:
+    if os.name != "nt" or not hasattr(os, "add_dll_directory"):
+        return
+    dirs: list[str] = []
+    lib_dir = os.path.dirname(os.path.abspath(lib_path))
+    if os.path.isdir(lib_dir):
+        dirs.append(lib_dir)
+    cuda_path = os.environ.get("CUDA_PATH")
+    if cuda_path:
+        for sub in ("bin", os.path.join("bin", "x64")):
+            d = os.path.join(cuda_path, sub)
+            if os.path.isdir(d):
+                dirs.append(d)
+    for d in dirs:
+        try:
+            _DLL_DIR_HANDLES.append(os.add_dll_directory(d))
+        except OSError:
+            pass
+
+
+def _load_cdll(path: str):
+    resolved = resolve_library_path(path) or path
+    _register_win_dll_dirs(resolved)
+    return C.CDLL(resolved)
+
+
 def load_library(path: str):
-    """Load `libq4.so` (or `libq4gpu.so`) and declare the functions that this binding calls."""
-    lib = C.CDLL(path)
+    """Load `libq4.so` / `libq4gpu.so` (or `q4gpu.dll` on Windows) and declare the functions this binding calls."""
+    lib = _load_cdll(path)
     signatures = dict(_SIGNATURES)
     if hasattr(lib, "q4gpu_model_load"):
         signatures.update(_GPU_SIGNATURES)
@@ -171,10 +218,9 @@ def load_library(path: str):
 
 
 def is_gpu_library(path: str) -> bool:
-    """True when the library at `path` is the GPU engine (`libq4gpu.so`); False when it is not or cannot be
-    loaded."""
+    """True when the library at `path` is the GPU engine (`libq4gpu.so` / `q4gpu.dll`); False otherwise."""
     try:
-        return hasattr(C.CDLL(path), "q4gpu_model_load")
+        return hasattr(_load_cdll(path), "q4gpu_model_load")
     except OSError:
         return False
 

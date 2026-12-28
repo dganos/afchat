@@ -72,7 +72,11 @@ public:
     bool is_mapped() const;
     // Pointer to the data of a tensor (only when mapped; bounds-checked against map_len_).
     const uint8_t *data(const TensorEntry &e) const;
+    // Thread-safe positioned read of `n` bytes starting at `offset` (pread on POSIX, OVERLAPPED ReadFile on Win32).
+    bool read_at(uint64_t offset, void *buf, size_t n) const;
+#if !defined(_WIN32)
     int fd() const { return fd_; }
+#endif
     const std::string &path() const { return path_; }
     // Reads the data of every tensor and compares its CRC-32 with the tensor table.
     bool verify(std::string &err) const;
@@ -92,7 +96,12 @@ public:
 private:
     File() = default;
     std::string path_;
+#if defined(_WIN32)
+    void *handle_ = nullptr;
+    mutable void *map_handle_ = nullptr;
+#else
     int fd_ = -1;
+#endif
     mutable std::mutex map_mu_;
     mutable void *map_ = nullptr;
     mutable size_t map_len_ = 0;
@@ -100,7 +109,7 @@ private:
     std::map<std::string, size_t> index_;
 };
 
-// Available host RAM in bytes (/proc/meminfo MemAvailable on Linux), or -1 when unknown.
+// Available host RAM in bytes (/proc/meminfo MemAvailable on Linux, GlobalMemoryStatusEx on Windows), or -1.
 int64_t host_mem_available_bytes();
 
 // CRC-32 (the zlib polynomial) of a byte range; `crc` is the value so far (0 at the start).

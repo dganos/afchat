@@ -1,16 +1,18 @@
 // q4g_model.cpp: the whole model on the GPU path from the converted files (q4g_model.h).
 #include "q4g_model.h"
 
-#include <fcntl.h>
-#include <unistd.h>
+#if !defined(_WIN32)
+#  include <fcntl.h>
+#  include <unistd.h>
+#endif
 
 #if !defined(Q4G_EMU)
-#if defined(__has_include) && __has_include(<cuda_runtime.h>)
-#include <cuda_runtime.h>
-#define Q4G_HAVE_CUDA_RUNTIME_H 1
-#else
-#include <dlfcn.h>
-#endif
+#  if defined(__has_include) && __has_include(<cuda_runtime.h>)
+#    include <cuda_runtime.h>
+#    define Q4G_HAVE_CUDA_RUNTIME_H 1
+#  elif !defined(_WIN32)
+#    include <dlfcn.h>
+#  endif
 #endif
 
 #include <algorithm>
@@ -603,21 +605,17 @@ struct Model::Impl {
         if (chunk.size() < opt.chunk_bytes) chunk.resize(opt.chunk_bytes);
         for (uint64_t done = 0; done < e->data_bytes;) {
             const size_t piece = static_cast<size_t>(std::min<uint64_t>(opt.chunk_bytes, e->data_bytes - done));
-            const off_t at = static_cast<off_t>(e->data_offset + done);
-            for (size_t got = 0; got < piece;) {
-                const ssize_t r = ::pread(f.fd(), chunk.data() + got, piece - got, at + static_cast<off_t>(got));
-                if (r <= 0) {
-                    err = "the read of tensor '" + name + "' from the weights file failed";
-                    return nullptr;
-                }
-                got += static_cast<size_t>(r);
+            const uint64_t at = e->data_offset + done;
+            if (!f.read_at(at, chunk.data(), piece)) {
+                err = "the read of tensor '" + name + "' from the weights file failed";
+                return nullptr;
             }
             if (!q4g_dev_upload(dev + done, chunk.data(), piece)) {
                 err = "the upload of tensor '" + name + "' failed";
                 return nullptr;
             }
-#if defined(POSIX_FADV_DONTNEED)
-            if (opt.drop_file_cache) (void)::posix_fadvise(f.fd(), at, static_cast<off_t>(piece), POSIX_FADV_DONTNEED);
+#if !defined(_WIN32) && defined(POSIX_FADV_DONTNEED)
+            if (opt.drop_file_cache) (void)::posix_fadvise(f.fd(), static_cast<off_t>(at), static_cast<off_t>(piece), POSIX_FADV_DONTNEED);
 #endif
             done += piece;
         }

@@ -8,10 +8,20 @@
 #include <limits>
 #include <thread>
 
-#include <fcntl.h>
-#include <sys/mman.h>
-#include <sys/stat.h>
-#include <unistd.h>
+#if defined(_WIN32)
+#  ifndef WIN32_LEAN_AND_MEAN
+#    define WIN32_LEAN_AND_MEAN
+#  endif
+#  ifndef NOMINMAX
+#    define NOMINMAX
+#  endif
+#  include <windows.h>
+#else
+#  include <fcntl.h>
+#  include <sys/mman.h>
+#  include <sys/stat.h>
+#  include <unistd.h>
+#endif
 
 namespace q4 {
 
@@ -66,6 +76,68 @@ struct Cursor {
     }
 };
 
+#if defined(_WIN32)
+struct WinEvent {
+    HANDLE h = nullptr;
+    WinEvent() { h = ::CreateEventW(nullptr, TRUE, FALSE, nullptr); }
+    ~WinEvent() {
+        if (h) ::CloseHandle(h);
+    }
+};
+
+std::string win32_err_string(DWORD code) {
+    char *msg = nullptr;
+    DWORD n = ::FormatMessageA(
+        FORMAT_MESSAGE_ALLOCATE_BUFFER | FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS,
+        nullptr, code, MAKELANGID(LANG_NEUTRAL, SUBLANG_DEFAULT), reinterpret_cast<LPSTR>(&msg), 0, nullptr);
+    std::string out = n && msg ? std::string(msg, n) : ("Win32 error " + std::to_string(code));
+    if (msg) ::LocalFree(msg);
+    while (!out.empty() && (out.back() == '\r' || out.back() == '\n' || out.back() == ' ')) out.pop_back();
+    return out;
+}
+
+std::wstring utf8_to_wide(const std::string &s) {
+    if (s.empty()) return std::wstring();
+    int len = ::MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, s.data(), static_cast<int>(s.size()), nullptr, 0);
+    UINT cp = CP_UTF8;
+    DWORD flags = MB_ERR_INVALID_CHARS;
+    if (len <= 0) {
+        cp = CP_ACP;
+        flags = 0;
+        len = ::MultiByteToWideChar(cp, flags, s.data(), static_cast<int>(s.size()), nullptr, 0);
+    }
+    if (len <= 0) return std::wstring();
+    std::wstring w(static_cast<size_t>(len), L'\0');
+    ::MultiByteToWideChar(cp, flags, s.data(), static_cast<int>(s.size()), &w[0], len);
+    return w;
+}
+
+bool win32_pread_all(void *handle, void *buf, size_t n, uint64_t off) {
+    if (!handle || handle == INVALID_HANDLE_VALUE) return false;
+    thread_local WinEvent ev;
+    if (!ev.h) return false;
+    uint8_t *p = static_cast<uint8_t *>(buf);
+    while (n > 0) {
+        const DWORD chunk = static_cast<DWORD>(std::min<size_t>(n, size_t(1) << 28));
+        ::ResetEvent(ev.h);
+        OVERLAPPED ov{};
+        ov.Offset = static_cast<DWORD>(off & 0xffffffffull);
+        ov.OffsetHigh = static_cast<DWORD>(off >> 32);
+        ov.hEvent = ev.h;
+        DWORD got = 0;
+        BOOL ok = ::ReadFile(static_cast<HANDLE>(handle), p, chunk, &got, &ov);
+        if (!ok) {
+            if (::GetLastError() != ERROR_IO_PENDING) return false;
+            if (!::GetOverlappedResult(static_cast<HANDLE>(handle), &ov, &got, TRUE)) return false;
+        }
+        if (got == 0) return false;
+        p += got;
+        n -= static_cast<size_t>(got);
+        off += static_cast<uint64_t>(got);
+    }
+    return true;
+}
+#else
 bool pread_all(int fd, void *buf, size_t n, uint64_t off) {
     uint8_t *p = static_cast<uint8_t *>(buf);
     while (n > 0) {
@@ -81,6 +153,7 @@ bool pread_all(int fd, void *buf, size_t n, uint64_t off) {
     }
     return true;
 }
+#endif
 
 }  // namespace
 
@@ -127,6 +200,11 @@ int64_t host_mem_available_bytes() {
     }
     std::fclose(f);
     return kb >= 0 ? static_cast<int64_t>(kb) * 1024 : -1;
+#elif defined(_WIN32)
+    MEMORYSTATUSEX ms{};
+    ms.dwLength = sizeof(ms);
+    if (!::GlobalMemoryStatusEx(&ms)) return -1;
+    return static_cast<int64_t>(ms.ullAvailPhys);
 #else
     return -1;
 #endif
@@ -146,6 +224,22 @@ std::unique_ptr<File> File::open(const std::string &path, uint32_t kind, bool ma
     }
     std::unique_ptr<File> f(new File());
     f->path_ = path;
+#if defined(_WIN32)
+    const std::wstring wpath = utf8_to_wide(path);
+    HANDLE hnd = ::CreateFileW(wpath.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+                               FILE_ATTRIBUTE_NORMAL | FILE_FLAG_RANDOM_ACCESS | FILE_FLAG_OVERLAPPED, nullptr);
+    if (hnd == INVALID_HANDLE_VALUE) {
+        err = path + ": " + win32_err_string(::GetLastError());
+        return nullptr;
+    }
+    f->handle_ = hnd;
+    LARGE_INTEGER fsz{};
+    if (!::GetFileSizeEx(hnd, &fsz) || fsz.QuadPart < 0) {
+        err = path + ": " + win32_err_string(::GetLastError());
+        return nullptr;
+    }
+    const uint64_t actual = static_cast<uint64_t>(fsz.QuadPart);
+#else
     f->fd_ = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
     if (f->fd_ < 0) {
         err = path + ": " + std::strerror(errno);
@@ -161,9 +255,10 @@ std::unique_ptr<File> File::open(const std::string &path, uint32_t kind, bool ma
         return nullptr;
     }
     const uint64_t actual = static_cast<uint64_t>(st.st_size);
+#endif
 
     uint8_t head[kHeaderBytes];
-    if (actual < kHeaderBytes || !pread_all(f->fd_, head, kHeaderBytes, 0)) {
+    if (actual < kHeaderBytes || !f->read_at(0, head, kHeaderBytes)) {
         err = path + ": too short for a Q4 container";
         return nullptr;
     }
@@ -202,7 +297,7 @@ std::unique_ptr<File> File::open(const std::string &path, uint32_t kind, bool ma
     }
 
     std::vector<uint8_t> meta(static_cast<size_t>(kv_bytes + table_bytes));
-    if (!meta.empty() && !pread_all(f->fd_, meta.data(), meta.size(), kv_offset)) {
+    if (!meta.empty() && !f->read_at(kv_offset, meta.data(), meta.size())) {
         err = path + ": cannot read the key-value block and the tensor table";
         return nullptr;
     }
@@ -293,9 +388,42 @@ std::unique_ptr<File> File::open(const std::string &path, uint32_t kind, bool ma
     return f;
 }
 
+bool File::read_at(uint64_t offset, void *buf, size_t n) const {
+    if (n == 0) return true;
+    if (buf == nullptr) return false;
+#if defined(_WIN32)
+    return win32_pread_all(handle_, buf, n, offset);
+#else
+    return pread_all(fd_, buf, n, offset);
+#endif
+}
+
 bool File::ensure_mapped(bool populate, std::string &err) const {
     std::lock_guard<std::mutex> lock(map_mu_);
     if (!map_) {
+#if defined(_WIN32)
+        if (!handle_ || handle_ == INVALID_HANDLE_VALUE || file_bytes == 0 ||
+            file_bytes > static_cast<uint64_t>(std::numeric_limits<size_t>::max())) {
+            err = path_ + ": file size cannot be mapped";
+            return false;
+        }
+        const size_t len = static_cast<size_t>(file_bytes);
+        HANDLE mh = ::CreateFileMappingW(static_cast<HANDLE>(handle_), nullptr, PAGE_READONLY, 0, 0, nullptr);
+        if (!mh) {
+            err = path_ + ": CreateFileMappingW failed: " + win32_err_string(::GetLastError());
+            return false;
+        }
+        void *m = ::MapViewOfFile(mh, FILE_MAP_READ, 0, 0, 0);
+        if (!m) {
+            const DWORD code = ::GetLastError();
+            ::CloseHandle(mh);
+            err = path_ + ": MapViewOfFile failed: " + win32_err_string(code);
+            return false;
+        }
+        map_handle_ = mh;
+        map_ = m;
+        map_len_ = len;
+#else
         if (fd_ < 0 || file_bytes == 0 || file_bytes > static_cast<uint64_t>(std::numeric_limits<size_t>::max())) {
             err = path_ + ": file size cannot be mapped";
             return false;
@@ -308,6 +436,7 @@ bool File::ensure_mapped(bool populate, std::string &err) const {
         }
         map_ = m;
         map_len_ = len;
+#endif
     }
     if (populate && !populated_) {
         populated_ = true;
@@ -358,8 +487,14 @@ bool File::is_mapped() const {
 }
 
 File::~File() {
+#if defined(_WIN32)
+    if (map_) ::UnmapViewOfFile(map_);
+    if (map_handle_) ::CloseHandle(static_cast<HANDLE>(map_handle_));
+    if (handle_ && handle_ != INVALID_HANDLE_VALUE) ::CloseHandle(static_cast<HANDLE>(handle_));
+#else
     if (map_) ::munmap(map_, map_len_);
     if (fd_ >= 0) ::close(fd_);
+#endif
 }
 
 bool File::verify(std::string &err) const {
@@ -368,7 +503,7 @@ bool File::verify(std::string &err) const {
         uint32_t crc = 0;
         for (uint64_t done = 0; done < e.data_bytes;) {
             const size_t n = static_cast<size_t>(e.data_bytes - done < buf.size() ? e.data_bytes - done : buf.size());
-            if (!pread_all(fd_, buf.data(), n, e.data_offset + done)) {
+            if (!read_at(e.data_offset + done, buf.data(), n)) {
                 err = path_ + ": cannot read tensor " + e.name;
                 return false;
             }
