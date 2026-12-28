@@ -559,11 +559,11 @@ test('forced-final turn retries on raw <tool_call> XML and strips leftover marku
   }
 })
 
-test('GET /ready checks live llama-server health and llama-launcher passes -np 1 --cache-ram 4096 + MTP flags', async () => {
-  const { startLlamaServers, buildChatServerArgs } = require('./llama-launcher')
+test('GET /ready checks live chat server health and launcher defaults to qwen4-lite (32 GB RAM safe)', async () => {
+  const { startLlamaServers, buildChatServerArgs, buildQwen4ServerArgs, resolveQwen4Artifacts } = require('./llama-launcher')
   const tmp = makeTmpDir('aristo-ready-launch-')
   try {
-    // 0. Pure buildChatServerArgs unit checks
+    // 0. Pure buildChatServerArgs unit checks (legacy ARISTO_ENGINE=llama mode)
     const defArgs = buildChatServerArgs({ chatModelPath: 'm.gguf' })
     assert.ok(defArgs.includes('--cache-ram') && defArgs[defArgs.indexOf('--cache-ram') + 1] === '4096')
     assert.ok(defArgs.includes('--spec-type') && defArgs[defArgs.indexOf('--spec-type') + 1] === 'draft-mtp,ngram-mod')
@@ -579,59 +579,139 @@ test('GET /ready checks live llama-server health and llama-launcher passes -np 1
     assert.ok(mtpOnlyArgs.includes('--spec-draft-n-max'))
     assert.ok(!mtpOnlyArgs.includes('--spec-ngram-mod-n-min'))
 
-    // 1. Verify llama-launcher spawns chatProc with -np 1 --cache-ram 4096 + MTP flags and honors ARISTO_ENGINE=qwen4-lite
-    const modelsDir = path.join(tmp, 'models'); fs.mkdirSync(modelsDir)
+    // 0b. Pure resolveQwen4Artifacts + buildQwen4ServerArgs unit checks
+    const modelsDir = path.join(tmp, 'models')
+    const q4Dir = path.join(modelsDir, 'qwen4')
+    const engDir = path.join(tmp, 'qwen4-lite')
+    const libDir = path.join(engDir, 'board', 'build-device')
+    const winLibDir = path.join(engDir, 'board', 'build-win')
+    fs.mkdirSync(q4Dir, { recursive: true })
+    fs.mkdirSync(libDir, { recursive: true })
+    fs.mkdirSync(winLibDir, { recursive: true })
+    const wFile = path.join(q4Dir, 'tiles-v1-lite-20g.q4w')
+    const tFile = path.join(q4Dir, 'tiles-v1.q4t')
+    const dfFile = path.join(q4Dir, 'dflash2-i4-lm4.q4df')
+    const encFile = path.join(q4Dir, 'encoding_qwen4.py')
+    const soFile = path.join(libDir, 'libq4gpu.so')
+    const dllFile = path.join(winLibDir, 'q4gpu.dll')
+    for (const f of [wFile, tFile, dfFile, encFile, soFile, dllFile]) fs.writeFileSync(f, 'x')
+
+    const artPosix = resolveQwen4Artifacts({ modelsDir, engineDir: engDir, pkg: {}, env: {}, platform: 'linux' })
+    assert.strictEqual(artPosix.modelDir, q4Dir)
+    assert.strictEqual(artPosix.weightsPath, wFile)
+    assert.strictEqual(artPosix.tablesPath, tFile)
+    assert.strictEqual(artPosix.dflash2Path, dfFile)
+    assert.strictEqual(artPosix.encoderPath, encFile)
+    assert.strictEqual(artPosix.libraryPath, soFile)
+
+    const artWin = resolveQwen4Artifacts({ modelsDir, engineDir: engDir, pkg: {}, env: {}, platform: 'win32' })
+    assert.strictEqual(artWin.libraryPath, dllFile)
+
+    const q4ArgsDf = buildQwen4ServerArgs({
+      modelDir: q4Dir, libraryPath: soFile, weightsPath: wFile, tablesPath: tFile,
+      dflash2Path: dfFile, encoderPath: encFile,
+    })
+    assert.ok(q4ArgsDf.includes('--snapshot-mem') && q4ArgsDf[q4ArgsDf.indexOf('--snapshot-mem') + 1] === '1024')
+    assert.ok(q4ArgsDf.includes('--ctx') && q4ArgsDf[q4ArgsDf.indexOf('--ctx') + 1] === '32768')
+    assert.ok(q4ArgsDf.includes('--slots') && q4ArgsDf[q4ArgsDf.indexOf('--slots') + 1] === '1')
+    assert.ok(q4ArgsDf.includes('--encoder') && q4ArgsDf[q4ArgsDf.indexOf('--encoder') + 1] === encFile)
+    assert.ok(q4ArgsDf.includes('--draft') && q4ArgsDf[q4ArgsDf.indexOf('--draft') + 1] === 'dflash2_both')
+    assert.ok(q4ArgsDf.includes('--dflash2-file') && q4ArgsDf[q4ArgsDf.indexOf('--dflash2-file') + 1] === dfFile)
+
+    const q4ArgsLookup = buildQwen4ServerArgs({
+      modelDir: q4Dir, libraryPath: soFile, weightsPath: wFile, tablesPath: tFile,
+    })
+    assert.ok(q4ArgsLookup.includes('--draft') && q4ArgsLookup[q4ArgsLookup.indexOf('--draft') + 1] === 'lookup')
+    assert.ok(!q4ArgsLookup.includes('--dflash2-file'))
+
+    // 1. Verify startLlamaServers default (qwen4-lite), external, and legacy llama modes
     const chatGguf = path.join(modelsDir, 'Qwen3.8-27B-UD-Q4_K_S.gguf')
     const embedGguf = path.join(modelsDir, 'bge-m3-Q8_0.gguf')
     fs.writeFileSync(chatGguf, 'fake-gguf')
     fs.writeFileSync(embedGguf, 'fake-embed')
-    const argsOut = path.join(tmp, 'args.txt')
+    const q4ArgsOut = path.join(tmp, 'q4-args.txt')
+    const llamaArgsOut = path.join(tmp, 'llama-args.txt')
+    const fakePy = path.join(tmp, 'fake-python.sh')
     const fakeBin = path.join(tmp, 'fake-llama.sh')
-    fs.writeFileSync(fakeBin, `#!/bin/sh\necho "$@" >> "${argsOut}"\nsleep 5\n`, { mode: 0o755 })
+    fs.writeFileSync(fakePy, `#!/bin/sh\necho "MMAP=$Q4_MMAP_TABLES POP=$Q4_POPULATE_TABLES $@" >> "${q4ArgsOut}"\nsleep 5\n`, { mode: 0o755 })
+    fs.writeFileSync(fakeBin, `#!/bin/sh\necho "$@" >> "${llamaArgsOut}"\nsleep 5\n`, { mode: 0o755 })
 
-    const prevBin = process.env.ARISTO_LLAMA_BIN
-    const prevDis = process.env.ARISTO_DISABLE_EMBEDDINGS
-    const prevEng = process.env.ARISTO_ENGINE
-    process.env.ARISTO_LLAMA_BIN = fakeBin
-    process.env.ARISTO_DISABLE_EMBEDDINGS = '1'
-    delete process.env.ARISTO_ENGINE
-    const launched = startLlamaServers({
-      llamaDir: tmp,
-      modelsDir,
-      agentPackagePath: path.join(__dirname, '../packages/aristo-agent'),
-      chatPort: '19435',
-      embedPort: '19436',
-    })
-    assert.ok(launched.chatProc, 'chatProc should spawn')
-    assert.strictEqual(launched.embedProc, null, 'embedProc must be skipped when ARISTO_DISABLE_EMBEDDINGS=1')
-    for (let i = 0; i < 20 && !fs.existsSync(argsOut); i++) await new Promise(r => setTimeout(r, 50))
-    launched.stop()
+    const saved = {
+      bin: process.env.ARISTO_LLAMA_BIN,
+      dis: process.env.ARISTO_DISABLE_EMBEDDINGS,
+      eng: process.env.ARISTO_ENGINE,
+      py: process.env.ARISTO_QWEN4_PYTHON,
+      lib: process.env.ARISTO_QWEN4_LIB,
+      mmap: process.env.Q4_MMAP_TABLES,
+      pop: process.env.Q4_POPULATE_TABLES,
+    }
+    try {
+      // 1a. Default mode spawns qwen4-lite even if llama-server is missing (when embeddings disabled)
+      process.env.ARISTO_LLAMA_BIN = path.join(tmp, 'missing-llama-server')
+      process.env.ARISTO_DISABLE_EMBEDDINGS = '1'
+      process.env.ARISTO_QWEN4_PYTHON = fakePy
+      process.env.ARISTO_QWEN4_LIB = soFile
+      delete process.env.ARISTO_ENGINE
+      delete process.env.Q4_MMAP_TABLES
+      delete process.env.Q4_POPULATE_TABLES
+      const launchedDef = startLlamaServers({
+        llamaDir: tmp, modelsDir, engineDir: engDir,
+        agentPackagePath: path.join(__dirname, '../packages/aristo-agent'),
+        chatPort: '19435', embedPort: '19436',
+      })
+      assert.strictEqual(launchedDef.engineMode, 'qwen4-lite')
+      assert.ok(launchedDef.chatProc, 'default qwen4-lite chatProc should spawn without llama-server')
+      assert.strictEqual(launchedDef.embedProc, null, 'embedProc must be skipped when ARISTO_DISABLE_EMBEDDINGS=1')
+      for (let i = 0; i < 20 && !fs.existsSync(q4ArgsOut); i++) await new Promise(r => setTimeout(r, 50))
+      launchedDef.stop()
 
-    // Test ARISTO_ENGINE=qwen4-lite skips chatProc while keeping embedProc
-    process.env.ARISTO_ENGINE = 'qwen4-lite'
-    process.env.ARISTO_DISABLE_EMBEDDINGS = '0'
-    const launchedQ4 = startLlamaServers({
-      llamaDir: tmp,
-      modelsDir,
-      agentPackagePath: path.join(__dirname, '../packages/aristo-agent'),
-      chatPort: '19435',
-      embedPort: '19436',
-    })
-    assert.strictEqual(launchedQ4.chatProc, null, 'chatProc must be skipped when ARISTO_ENGINE=qwen4-lite')
-    assert.ok(launchedQ4.embedProc, 'embedProc must still spawn under ARISTO_ENGINE=qwen4-lite')
-    launchedQ4.stop()
+      // 1b. ARISTO_ENGINE=external skips chatProc while keeping embedProc
+      process.env.ARISTO_LLAMA_BIN = fakeBin
+      process.env.ARISTO_ENGINE = 'external'
+      process.env.ARISTO_DISABLE_EMBEDDINGS = '0'
+      const launchedExt = startLlamaServers({
+        llamaDir: tmp, modelsDir, engineDir: engDir,
+        agentPackagePath: path.join(__dirname, '../packages/aristo-agent'),
+        chatPort: '19435', embedPort: '19436',
+      })
+      assert.strictEqual(launchedExt.chatProc, null, 'chatProc must be skipped when ARISTO_ENGINE=external')
+      assert.ok(launchedExt.embedProc, 'embedProc must still spawn under ARISTO_ENGINE=external')
+      launchedExt.stop()
 
-    if (prevBin === undefined) delete process.env.ARISTO_LLAMA_BIN
-    else process.env.ARISTO_LLAMA_BIN = prevBin
-    if (prevDis === undefined) delete process.env.ARISTO_DISABLE_EMBEDDINGS
-    else process.env.ARISTO_DISABLE_EMBEDDINGS = prevDis
-    if (prevEng === undefined) delete process.env.ARISTO_ENGINE
-    else process.env.ARISTO_ENGINE = prevEng
+      // 1c. Legacy ARISTO_ENGINE=llama spawns llama-chat with -np 1 --cache-ram 4096 + MTP flags
+      process.env.ARISTO_ENGINE = 'llama'
+      process.env.ARISTO_DISABLE_EMBEDDINGS = '1'
+      const launchedLlama = startLlamaServers({
+        llamaDir: tmp, modelsDir, engineDir: engDir,
+        agentPackagePath: path.join(__dirname, '../packages/aristo-agent'),
+        chatPort: '19435', embedPort: '19436',
+      })
+      assert.ok(launchedLlama.chatProc, 'legacy llama chatProc should spawn')
+      for (let i = 0; i < 20 && (!fs.existsSync(llamaArgsOut) || !fs.readFileSync(llamaArgsOut, 'utf-8').includes('--spec-type')); i++) {
+        await new Promise(r => setTimeout(r, 50))
+      }
+      launchedLlama.stop()
+    } finally {
+      const restore = (k, v) => { if (v === undefined) delete process.env[k]; else process.env[k] = v }
+      restore('ARISTO_LLAMA_BIN', saved.bin)
+      restore('ARISTO_DISABLE_EMBEDDINGS', saved.dis)
+      restore('ARISTO_ENGINE', saved.eng)
+      restore('ARISTO_QWEN4_PYTHON', saved.py)
+      restore('ARISTO_QWEN4_LIB', saved.lib)
+      restore('Q4_MMAP_TABLES', saved.mmap)
+      restore('Q4_POPULATE_TABLES', saved.pop)
+    }
 
-    const recorded = fs.readFileSync(argsOut, 'utf-8')
-    assert.ok(recorded.includes('-np 1'), `expected -np 1 in llama-chat args, got: ${recorded}`)
-    assert.ok(recorded.includes('--cache-ram 4096'), `expected --cache-ram 4096 in llama-chat args, got: ${recorded}`)
-    assert.ok(recorded.includes('--spec-type draft-mtp,ngram-mod'), `expected --spec-type draft-mtp,ngram-mod, got: ${recorded}`)
+    const q4Recorded = fs.readFileSync(q4ArgsOut, 'utf-8')
+    assert.ok(q4Recorded.includes('MMAP=0 POP=0'), `expected 32 GB RAM safe env defaults, got: ${q4Recorded}`)
+    assert.ok(q4Recorded.includes('--snapshot-mem 1024'), `expected --snapshot-mem 1024, got: ${q4Recorded}`)
+    assert.ok(q4Recorded.includes('--draft dflash2_both'), `expected --draft dflash2_both, got: ${q4Recorded}`)
+    assert.ok(q4Recorded.includes('--alias qwen4-35b-a3b'), `expected --alias qwen4-35b-a3b, got: ${q4Recorded}`)
+
+    const llamaRecorded = fs.readFileSync(llamaArgsOut, 'utf-8')
+    assert.ok(llamaRecorded.includes('-np 1'), `expected -np 1 in llama-chat args, got: ${llamaRecorded}`)
+    assert.ok(llamaRecorded.includes('--cache-ram 4096'), `expected --cache-ram 4096 in llama-chat args, got: ${llamaRecorded}`)
+    assert.ok(llamaRecorded.includes('--spec-type draft-mtp,ngram-mod'), `expected --spec-type draft-mtp,ngram-mod, got: ${llamaRecorded}`)
 
     // 2. Verify GET /ready reflects live llama-server health (not stale cached true)
     const fake = createFakeLlama()

@@ -9,7 +9,7 @@
 #>
 [CmdletBinding()]
 param(
-  [Parameter(Mandatory = $true)] [string]$ModelDir,
+  [string]$ModelDir = '',
   [string]$Weights = '',
   [string]$Tables = '',
   [string]$DFlash2File = '',
@@ -30,6 +30,10 @@ $ErrorActionPreference = 'Stop'
 
 $Root = Split-Path -Parent $PSScriptRoot
 $EngineRoot = Join-Path $Root 'engines\qwen4-lite'
+if (-not $ModelDir) {
+  $q4Sub = Join-Path $Root 'resources\models\qwen4'
+  $ModelDir = if (Test-Path $q4Sub) { $q4Sub } else { Join-Path $Root 'resources\models' }
+}
 if (-not (Test-Path $ModelDir)) {
   throw "ModelDir not found: $ModelDir"
 }

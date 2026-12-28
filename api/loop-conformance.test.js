@@ -30,7 +30,7 @@ const buildTools = () => []
 const capToolResult = (x) => x
 const formatDataStreamPart = () => ''
 let currentQuestion = ''
-let currentModel = 'qwen3.8-27b'  // module state referenced by the loop
+let currentModel = 'qwen4-35b-a3b'  // module state referenced by the loop
 let TOOL_IMPLS = {}
 let streamOneLlamaTurn = async () => ({ content: '', toolCalls: [], promptTokens: 0, completionTokens: 0 })
 

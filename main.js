@@ -41,12 +41,16 @@ async function waitForPort(url, retries = 40, intervalMs = 500) {
 app.whenReady().then(async () => {
   const modelsDir = process.env.ARISTO_MODELS_DIR || getResourcePath('models')
   const llamaDir = getResourcePath('llama')
+  const engineDir = process.env.ARISTO_QWEN4_ENGINE_DIR || (
+    app.isPackaged ? getResourcePath('qwen4-lite') : path.join(__dirname, 'engines', 'qwen4-lite')
+  )
   const agentPkg = process.env.AGENT_PACKAGE || path.join(__dirname, 'packages', 'aristo-agent')
 
   llamaServers = startLlamaServers({
     llamaDir,
     modelsDir,
     agentPackagePath: agentPkg,
+    engineDir,
     chatPort: LLAMA_PORT,
     embedPort: LLAMA_EMBED_PORT,
     onLog: sendLog,
@@ -87,7 +91,7 @@ app.whenReady().then(async () => {
 
   // Wait for API server (and in dev, Next dev server). Don't block opening the
   // window on llama-server model loading — the UI shows a boot loader while
-  // polling /ready until qwen3.8 finishes loading into memory.
+  // polling /ready until qwen4-35b-a3b finishes loading into memory.
   const waits = [
     waitForPort('http://localhost:3001/health'),
   ]

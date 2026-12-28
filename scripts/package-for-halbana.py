@@ -1,30 +1,28 @@
 #!/usr/bin/env python3
-"""Prepare Aristo GGUF models for air-gap sanitization ("הלבנה").
+"""Prepare Aristo models for air-gap sanitization ("halbana").
 
 Enforces strict transfer constraints:
   - Every single file is strictly <= MAX_FILE_BYTES   (default: 1,900,000,000 B = 1.90 GB < 2 GB)
   - Every batch folder is strictly <= MAX_FOLDER_BYTES (default: 9,600,000,000 B = 9.60 GB < 10 GB)
 
-Layout produced under OUT_DIR (default: dist/halbana/):
-  batch_01/
-    Qwen3.8-27B-UD-Q4_K_S.gguf.part00   (1.90 GB)
-    Qwen3.8-27B-UD-Q4_K_S.gguf.part01   (1.90 GB)
-    ...                                 (total <= 9.60 GB < 10 GB)
-  batch_02/
-    ...                                 (last chat part + bge-m3-Q8_0.gguf + helper scripts)
-    SHA256SUMS.txt                      (SHA-256 of every part AND every reassembled .gguf)
-    reassemble.bat                      (double-click on Windows air-gapped box)
-    reassemble.ps1                      (rejoins parts, verifies SHA-256, places into resources\\models)
-    README-HALBANA.txt
+Modes:
+  - qwen4 (DEFAULT): Qwen4-35B-A3B (qwen4-lite) + bge-m3 + optional q4gpu.dll (~5 folders <= 10 GB)
+      * resources/models/qwen4/tiles-v1-lite-20g.q4w  (~19.3 GB, split into <= 1.90 GB parts)
+      * resources/models/qwen4/tiles-v1.q4t           (~21.6 GB, split into <= 1.90 GB parts)
+      * resources/models/qwen4/dflash2-i4-lm4.q4df    (~0.40 GB, optional)
+      * resources/models/qwen4/tiktoken.model, tokenizer_config.json, encoding_qwen4.py
+      * resources/models/bge-m3-Q8_0.gguf             (~0.64 GB)
+      * optional q4gpu.dll (engines/qwen4-lite/board/build-win/q4gpu.dll or --dll)
+  - gguf (legacy opt-in): Qwen3.8-27B GGUF + bge-m3-Q8_0.gguf (~2 folders <= 10 GB)
 
 Note: Parts are raw binary slices (not nested zips) so CDR/sanitization scanners
-see flat binary chunks with no archive recursion, and `copy /b` / PowerShell
-rejoins them in seconds with zero extra tools required on the air-gapped Windows box.
+see flat binary chunks with no archive recursion, and PowerShell rejoins them
+in seconds with zero extra tools required on the air-gapped Windows box.
 
 Usage:
     python3 scripts/package-for-halbana.py
-    python3 scripts/package-for-halbana.py --download          # download missing GGUFs from HF first
-    python3 scripts/package-for-halbana.py --out dist/halbana  # custom output dir
+    python3 scripts/package-for-halbana.py --qwen4-dir /path/to/qwen4 --models-dir resources/models
+    python3 scripts/package-for-halbana.py --mode gguf --download
 """
 
 from __future__ import annotations
@@ -33,10 +31,8 @@ import argparse
 import hashlib
 import json
 import os
-import re
 import shutil
 import subprocess
-import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -48,8 +44,11 @@ MAX_FOLDER_BYTES = 9_600_000_000    # 9.60 GB  (< 10 GB / 10,000,000,000 B)
 HARD_FILE_LIMIT = 2_000_000_000     # 2.00 GB hard assertion
 HARD_FOLDER_LIMIT = 10_000_000_000  # 10.00 GB hard assertion
 
-DEFAULT_CHAT_URL = "https://huggingface.co/unsloth/Qwen3.8-27B-GGUF/resolve/main/Qwen3.8-27B-UD-Q4_K_S.gguf"
+DEFAULT_CHAT_GGUF_URL = "https://huggingface.co/unsloth/Qwen3.8-27B-GGUF/resolve/main/Qwen3.8-27B-UD-Q4_K_S.gguf"
+DEFAULT_CHAT_GGUF_NAME = "Qwen3.8-27B-UD-Q4_K_S.gguf"
 DEFAULT_EMBED_URL = "https://huggingface.co/gpustack/bge-m3-GGUF/resolve/main/bge-m3-Q8_0.gguf"
+DEFAULT_DLL_PATH = ROOT / "engines" / "qwen4-lite" / "board" / "build-win" / "q4gpu.dll"
+QWEN4_TOKENIZER_FILES = ("tiktoken.model", "tokenizer_config.json", "encoding_qwen4.py")
 
 BUF_SIZE = 8 * 1024 * 1024  # 8 MiB streaming I/O buffer
 
@@ -71,7 +70,7 @@ def download_resumable(url: str, dest: Path) -> None:
 def resolve_gguf(models_dir: Path, configured_file: str | None, hint: str, exclude_hint: str = "") -> Path | None:
     if not models_dir.exists():
         return None
-    if configured_file:
+    if configured_file and configured_file.lower().endswith(".gguf"):
         exact = models_dir / configured_file
         if exact.is_file():
             return exact
@@ -86,6 +85,19 @@ def resolve_gguf(models_dir: Path, configured_file: str | None, hint: str, exclu
         if excl_lc and excl_lc in lc:
             continue
         if hint_lc in lc:
+            return p
+    return None
+
+
+def resolve_by_name_or_ext(directory: Path, configured_name: str | None, ext: str) -> Path | None:
+    if not directory or not directory.exists():
+        return None
+    if configured_name:
+        exact = directory / configured_name
+        if exact.is_file():
+            return exact
+    for p in sorted(directory.iterdir()):
+        if p.is_file() and p.name.lower().endswith(ext.lower()):
             return p
     return None
 
@@ -140,11 +152,12 @@ def split_and_hash(src: Path, staging_dir: Path, max_chunk: int) -> tuple[str, l
     return full_hasher.hexdigest(), parts
 
 
-def write_reassemble_helpers(target_dir: Path, manifest: list[dict], part_hashes: list[tuple[str, str]]) -> None:
+def write_reassemble_helpers(target_dir: Path, manifest: list[dict], part_hashes: list[tuple[str, str]], mode: str) -> None:
     # 1. SHA256SUMS.txt (full files + every part)
-    lines = ["# Full reassembled GGUF checksums:"]
+    lines = ["# Full reassembled model/artifact checksums:"]
     for item in manifest:
-        lines.append(f"{item['sha256']}  {item['filename']}")
+        sub = f"{item['subdir']}/" if item.get("subdir") else ""
+        lines.append(f"{item['sha256']}  {sub}{item['filename']}")
     lines.append("")
     lines.append("# Individual transfer part checksums:")
     for name, digest in part_hashes:
@@ -152,14 +165,14 @@ def write_reassemble_helpers(target_dir: Path, manifest: list[dict], part_hashes
     (target_dir / "SHA256SUMS.txt").write_text("\n".join(lines) + "\n", encoding="utf-8")
 
     # 2. manifest.json (read by reassemble.ps1)
-    (target_dir / "manifest.json").write_text(json.dumps({"models": manifest}, indent=2) + "\n", encoding="utf-8")
+    (target_dir / "manifest.json").write_text(json.dumps({"mode": mode, "models": manifest}, indent=2) + "\n", encoding="utf-8")
 
-    # 3. reassemble.ps1
+    # 3. reassemble.ps1 (100% pure ASCII for Windows PowerShell 5.1 safety)
     ps1 = r'''<#
 .SYNOPSIS
   Reassemble sanitized (halbana) Aristo model parts into resources\models and verify SHA-256.
 .EXAMPLE
-  powershell -ExecutionPolicy Bypass -File reassemble.ps1 -TargetDir "C:\Program Files\Aristo\resources\models"
+  powershell -ExecutionPolicy Bypass -File reassemble.ps1 -TargetDir "C:\Aristo\resources\models"
 #>
 param(
   [string]$SourceDir = $PSScriptRoot,
@@ -187,9 +200,13 @@ $manifest = Get-Content $manifestPath -Raw | ConvertFrom-Json
 
 New-Item -ItemType Directory -Force -Path $TargetDir | Out-Null
 
+$hasDll = $false
 foreach ($m in $manifest.models) {
-  $outPath = Join-Path $TargetDir $m.filename
-  Write-Host "==> Assembling $($m.filename) ($($m.parts.Count) file(s))..." -ForegroundColor Cyan
+  $destDir = if ($m.subdir) { Join-Path $TargetDir $m.subdir } else { $TargetDir }
+  New-Item -ItemType Directory -Force -Path $destDir | Out-Null
+  $outPath = Join-Path $destDir $m.filename
+  if ($m.kind -eq 'dll') { $hasDll = $true }
+  Write-Host "==> Assembling $($m.filename) ($($m.parts.Count) file(s)) -> $destDir..." -ForegroundColor Cyan
   $outStream = [System.IO.File]::Open($outPath, [System.IO.FileMode]::Create)
   $buf = New-Object byte[] (8MB)
   try {
@@ -216,10 +233,14 @@ foreach ($m in $manifest.models) {
 }
 
 Write-Host ""
-Write-Host "All models assembled & verified in: $TargetDir" -ForegroundColor Green
-Write-Host "Copy them into <Aristo install dir>\resources\models and start Aristo." -ForegroundColor Cyan
+Write-Host "All artifacts assembled & verified in: $TargetDir" -ForegroundColor Green
+Write-Host "Place model files into <Aristo install dir>\resources\models (keeping qwen4\ subfolder if present)." -ForegroundColor Cyan
+if ($hasDll) {
+  Write-Host "Place dll\q4gpu.dll into <Aristo install dir>\engines\qwen4-lite\board\build-win\q4gpu.dll." -ForegroundColor Cyan
+}
+Write-Host "Then start Aristo." -ForegroundColor Cyan
 '''
-    (target_dir / "reassemble.ps1").write_text(ps1, encoding="utf-8")
+    (target_dir / "reassemble.ps1").write_text(ps1, encoding="ascii")
 
     # 4. reassemble.bat (double-click wrapper)
     bat = (
@@ -229,12 +250,13 @@ Write-Host "Copy them into <Aristo install dir>\resources\models and start Arist
         "powershell -NoProfile -ExecutionPolicy Bypass -File \"%~dp0reassemble.ps1\" -SourceDir \"%~dp0\"\r\n"
         "pause\r\n"
     )
-    (target_dir / "reassemble.bat").write_text(bat, encoding="utf-8")
+    (target_dir / "reassemble.bat").write_text(bat, encoding="ascii")
 
     # 5. README-HALBANA.txt
+    label = "qwen4-35b-a3b (qwen4-lite) + bge-m3" if mode == "qwen4" else "qwen3.8-27b (legacy GGUF) + bge-m3"
     readme = (
-        "Aristo — חבילת מודלים להלבנה (qwen3.8-27b + bge-m3)\r\n"
-        "====================================================\r\n\r\n"
+        f"Aristo — חבילת מודלים להלבנה ({label})\r\n"
+        "=============================================================\r\n\r\n"
         "מבנה:\r\n"
         "- כל תיקיית batch_NN קטנה מ-10 GB.\r\n"
         "- כל קובץ בודד קטן מ-2 GB.\r\n\r\n"
@@ -243,19 +265,24 @@ Write-Host "Copy them into <Aristo install dir>\resources\models and start Arist
         "2. הריצו מתוך התיקייה שבה נמצא reassemble.bat:\r\n"
         "     powershell -ExecutionPolicy Bypass -File reassemble.ps1 -SourceDir C:\\AristoModels -TargetDir \"<Aristo>\\resources\\models\"\r\n"
         "   או פשוט לחצו פעמיים על reassemble.bat (מאחד לתוך assembled_models ומוודא SHA-256).\r\n"
-        "3. הפעילו את Aristo.\r\n"
+        "3. אם קיים קובץ dll\\q4gpu.dll, העתיקו אותו ל-<Aristo>\\engines\\qwen4-lite\\board\\build-win\\q4gpu.dll.\r\n"
+        "4. במצב qwen4-lite ודאו שהחבילות fastapi, uvicorn, tiktoken, numpy מותקנות ב-Python.\r\n"
+        "5. הפעילו את Aristo.\r\n"
     )
     (target_dir / "README-HALBANA.txt").write_text(readme, encoding="utf-8")
 
 
 def main() -> None:
-    ap = argparse.ArgumentParser(description="Package Aristo GGUF models for sanitization (<=10 GB/folder, <=2 GB/file).")
+    ap = argparse.ArgumentParser(description="Package Aristo models for sanitization (<=10 GB/folder, <=2 GB/file).")
+    ap.add_argument("--mode", choices=("qwen4", "gguf"), default="qwen4", help="Packaging mode: qwen4 (default) or gguf (legacy)")
     ap.add_argument("--models-dir", type=Path, default=Path(os.environ.get("MODELS_DIR", ROOT / "resources" / "models")))
+    ap.add_argument("--qwen4-dir", type=Path, default=None, help="Directory holding Qwen4 .q4w/.q4t/.q4df + tokenizer files (default: <models-dir>/qwen4)")
+    ap.add_argument("--dll", type=Path, default=None, help="Optional path to Windows q4gpu.dll to include in the bundle")
     ap.add_argument("--out", type=Path, default=ROOT / "dist" / "halbana")
     ap.add_argument("--max-file-bytes", type=int, default=MAX_FILE_BYTES)
     ap.add_argument("--max-folder-bytes", type=int, default=MAX_FOLDER_BYTES)
-    ap.add_argument("--download", action="store_true", help="Download missing GGUF files from Hugging Face first")
-    ap.add_argument("--chat-url", default=DEFAULT_CHAT_URL)
+    ap.add_argument("--download", action="store_true", help="Download missing GGUF files (bge-m3, and chat GGUF in --mode gguf) from HF first")
+    ap.add_argument("--chat-url", default=DEFAULT_CHAT_GGUF_URL)
     ap.add_argument("--embed-url", default=DEFAULT_EMBED_URL)
     args = ap.parse_args()
 
@@ -267,27 +294,69 @@ def main() -> None:
     pkg = json.loads(PKG_PATH.read_text(encoding="utf-8"))
     chat_cfg = pkg.get("model") or {}
     embed_cfg = pkg.get("embed_model") or {}
-    chat_name = chat_cfg.get("file", "Qwen3.8-27B-UD-Q4_K_S.gguf")
     embed_name = embed_cfg.get("file", "bge-m3-Q8_0.gguf")
 
-    chat_src = resolve_gguf(args.models_dir, chat_name, "qwen3.8", exclude_hint="bge-m3")
     embed_src = resolve_gguf(args.models_dir, embed_name, embed_cfg.get("id", "bge-m3"))
+    if args.download and embed_src is None:
+        embed_src = args.models_dir / embed_name
+        download_resumable(args.embed_url, embed_src)
 
-    if args.download:
-        if embed_src is None:
-            embed_src = args.models_dir / embed_name
-            download_resumable(args.embed_url, embed_src)
-        if chat_src is None:
+    # (kind, src_path, canonical_filename, target_subdir)
+    sources: list[tuple[str, Path, str, str]] = []
+
+    if args.mode == "qwen4":
+        q4_dir = args.qwen4_dir
+        if q4_dir is None:
+            sub = args.models_dir / "qwen4"
+            q4_dir = sub if sub.is_dir() else args.models_dir
+
+        weights_name = chat_cfg.get("weights") or chat_cfg.get("file") or "tiles-v1-lite-20g.q4w"
+        if not weights_name.lower().endswith(".q4w"):
+            weights_name = "tiles-v1-lite-20g.q4w"
+        tables_name = chat_cfg.get("tables") or "tiles-v1.q4t"
+        dflash2_name = chat_cfg.get("dflash2") or "dflash2-i4-lm4.q4df"
+
+        weights_src = resolve_by_name_or_ext(q4_dir, weights_name, ".q4w")
+        tables_src = resolve_by_name_or_ext(q4_dir, tables_name, ".q4t")
+        dflash2_src = resolve_by_name_or_ext(q4_dir, dflash2_name, ".q4df")
+
+        if not weights_src:
+            raise SystemExit(f"Qwen4 weights (.q4w) not found in {q4_dir} (expected {weights_name}).")
+        if not tables_src:
+            raise SystemExit(f"Qwen4 row tables (.q4t) not found in {q4_dir} (expected {tables_name}).")
+
+        sources.append(("weights", weights_src, weights_src.name, "qwen4"))
+        sources.append(("tables", tables_src, tables_src.name, "qwen4"))
+        if dflash2_src:
+            sources.append(("dflash2", dflash2_src, dflash2_src.name, "qwen4"))
+        else:
+            print(f"WARNING: no .q4df DFlash2 draft model found in {q4_dir}; server will fall back to --draft lookup.")
+
+        for tok_name in QWEN4_TOKENIZER_FILES:
+            tok_path = q4_dir / tok_name
+            if tok_path.is_file():
+                sources.append(("tokenizer", tok_path, tok_name, "qwen4"))
+            else:
+                print(f"WARNING: tokenizer file missing in {q4_dir}: {tok_name}")
+
+        dll_path = args.dll if args.dll is not None else (DEFAULT_DLL_PATH if DEFAULT_DLL_PATH.is_file() else None)
+        if dll_path is not None:
+            if not dll_path.is_file():
+                raise SystemExit(f"--dll file not found: {dll_path}")
+            sources.append(("dll", dll_path, dll_path.name, "dll"))
+    else:
+        cfg_file = chat_cfg.get("file", "")
+        chat_name = cfg_file if cfg_file.lower().endswith(".gguf") else DEFAULT_CHAT_GGUF_NAME
+        chat_src = resolve_gguf(args.models_dir, chat_name, "qwen3.8", exclude_hint="bge-m3")
+        if args.download and chat_src is None:
             chat_src = args.models_dir / chat_name
             download_resumable(args.chat_url, chat_src)
+        if not chat_src:
+            raise SystemExit(f"Chat model GGUF not found in {args.models_dir} (expected {chat_name}). Pass --download to fetch it.")
+        sources.append(("chat", chat_src, chat_name, ""))
 
-    sources: list[tuple[str, Path, str]] = []
-    if chat_src:
-        sources.append(("chat", chat_src, chat_name))
-    else:
-        raise SystemExit(f"Chat model GGUF not found in {args.models_dir} (expected {chat_name}). Pass --download to fetch it.")
     if embed_src:
-        sources.append(("embed", embed_src, embed_name))
+        sources.append(("embed", embed_src, embed_name, ""))
     else:
         raise SystemExit(f"Embedding model GGUF not found in {args.models_dir} (expected {embed_name}). Pass --download to fetch it.")
 
@@ -299,12 +368,9 @@ def main() -> None:
     manifest: list[dict] = []
     all_parts: list[tuple[Path, int, str]] = []
 
-    for kind, src, canonical_name in sources:
-        print(f"==> Processing {kind} model: {src.name} ({fmt_gb(src.stat().st_size)})")
-        # Normalize filename to the canonical name expected by packages/aristo-agent/package.json
-        norm_src = src
-        full_sha, parts = split_and_hash(norm_src, staging, args.max_file_bytes)
-        # Rename parts if source filename differed from canonical_name
+    for kind, src, canonical_name, subdir in sources:
+        print(f"==> Processing {kind}: {src.name} ({fmt_gb(src.stat().st_size)})")
+        full_sha, parts = split_and_hash(src, staging, args.max_file_bytes)
         renamed_parts: list[tuple[Path, int, str]] = []
         for p, sz, psha in parts:
             if src.name != canonical_name:
@@ -313,20 +379,22 @@ def main() -> None:
                 p.rename(new_p)
                 p = new_p
             renamed_parts.append((p, sz, psha))
-        manifest.append({
+        entry = {
             "kind": kind,
             "filename": canonical_name,
             "size": src.stat().st_size,
             "sha256": full_sha,
             "parts": [p.name for p, _, _ in renamed_parts],
-        })
+        }
+        if subdir:
+            entry["subdir"] = subdir
+        manifest.append(entry)
         all_parts.extend(renamed_parts)
 
     # Pack parts into batch_01/, batch_02/, ... strictly <= max_folder_bytes
     batches: list[list[tuple[Path, int, str]]] = []
     cur_batch: list[tuple[Path, int, str]] = []
     cur_size = 0
-    # Reserve 1 MB headroom in the last batch for helper scripts + checksums
     for item in all_parts:
         p, sz, psha = item
         if sz > HARD_FILE_LIMIT:
@@ -354,7 +422,7 @@ def main() -> None:
         for p, _, _ in batch:
             shutil.move(str(p), str(bdir / p.name))
         if idx == len(batches):
-            write_reassemble_helpers(bdir, manifest, part_hashes)
+            write_reassemble_helpers(bdir, manifest, part_hashes, args.mode)
 
     shutil.rmtree(staging, ignore_errors=True)
 
@@ -368,7 +436,7 @@ def main() -> None:
         for f in files:
             fsz = f.stat().st_size
             assert fsz <= HARD_FILE_LIMIT, f"{f} exceeds 2 GB: {fsz}"
-            print(f"    - {f.name:<40} {fmt_gb(fsz)}")
+            print(f"    - {f.name:<44} {fmt_gb(fsz)}")
 
     print(f"\nOK: Ready for sanitization in {args.out}")
 

@@ -3,9 +3,13 @@
   "version": 13,
   "description": "QA over a document corpus. The model is not handed the documents — it must use read-only filesystem tools to find and read the right passage, then answer grounded in the text. Single source of truth for both afchat_lab (Python) and the Aristo app (JS): both load this package and supply only the tool implementations for their runtime.",
   "model": {
-    "id": "qwen3.8-27b",
-    "label": "qwen3.8-27b",
-    "file": "Qwen3.8-27B-UD-Q4_K_S.gguf",
+    "id": "qwen4-35b-a3b",
+    "label": "qwen4-35b-a3b",
+    "engine": "qwen4-lite",
+    "file": "tiles-v1-lite-20g.q4w",
+    "weights": "tiles-v1-lite-20g.q4w",
+    "tables": "tiles-v1.q4t",
+    "dflash2": "dflash2-i4-lm4.q4df",
     "context_length": 32768
   },
   "_comment_embed_model": "Local embedding model for the semantic-retrieval supplement in search_content (rescues cross-language term-mismatch cases grep misses). Open, on-device via the bundled llama.cpp server. Declared here — NOT hardcoded in the loop code — so the app and build scripts read the SAME id/file/knobs.",
@@ -60,7 +64,7 @@
     ],
     "ctx_chars": 11000,
     "models": [
-      "qwen3.8-27b"
+      "qwen4-35b-a3b"
     ],
     "_comment_router": "RAG mode is a CHAT first: a tiny routing call (same model, ~3 tokens, temp 0) decides whether the user's message needs the documents at all. 'chat' → a plain conversational turn with chat_system_prompt, NO retrieval (greetings/thanks/meta must not get a 4k-token excerpt dump); 'docs' → the retrieve-then-inject flow. On any router error default to 'docs' (QA is the primary use). The lab benchmark (rag_eval) bypasses the router — every benchmark item is a docs question by construction.",
     "router_prompt": "You are a router. Decide if the user's LAST message asks for INFORMATION (route: docs) or is pure social talk (route: chat). Any question — about values, times, weights, procedures, names, limits, anything — is docs. Only greetings, thanks, goodbyes, and questions about YOU (the assistant) are chat. When unsure, answer docs.\nExamples:\nשלום → chat\nתודה רבה → chat\nמי אתה? → chat\nהיי מה נשמע → chat\nכמה שוקל המסוק? → docs\nמה זמן הטיסה המרבי? → docs\nמה הנוהל במקרה של אש? → docs\nמהירות מרבית? → docs\nAnswer with EXACTLY one word: docs or chat.",

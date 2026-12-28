@@ -17,7 +17,7 @@ const L = createLearning({
   packagePrompt: () => 'BASE PROMPT\nline two',
   currentPrompt: () => prompt,
   applyPrompt: (t) => { prompt = t; applied.push(t) },
-  currentModel: () => 'qwen3.8-27b',
+  currentModel: () => 'qwen4-35b-a3b',
   numCtx: 32768,
   streamOneLlamaTurn: async () => { throw new Error('not used') },
   listDirectory: async () => 'a.md\nb.md',

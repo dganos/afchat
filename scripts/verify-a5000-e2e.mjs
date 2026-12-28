@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // Automated end-to-end verification for Aristo on Windows/Linux with llama.cpp
-// (qwen3.8-27b + bge-m3), designed for RTX A5000 (24 GB VRAM) test machines.
+// (qwen4-35b-a3b + bge-m3), designed for RTX A5000 (24 GB VRAM) test machines.
 //
 // Usage:
 //   node scripts/verify-a5000-e2e.mjs           # spawns start-server.js, tests, cleans up
@@ -184,9 +184,9 @@ async function main() {
     try {
       chatRes = await verifyChat()
       const tools = chatRes.toolCalls.map((t) => t.toolName).join(', ') || 'none'
-      record('qwen3.8 chat + tools', true, `${chatRes.elapsedS}s, tools=[${tools}], answer="${chatRes.text.trim().slice(0, 80)}"`)
+      record('qwen4-35b-a3b chat + tools', true, `${chatRes.elapsedS}s, tools=[${tools}], answer="${chatRes.text.trim().slice(0, 80)}"`)
     } catch (e) {
-      record('qwen3.8 chat + tools', false, e.message)
+      record('qwen4-35b-a3b chat + tools', false, e.message)
     }
 
     if (!SKIP_SPEEDTEST) {

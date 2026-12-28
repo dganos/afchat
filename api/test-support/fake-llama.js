@@ -6,7 +6,7 @@
 
 const http = require('http')
 
-const MODEL = 'qwen3.8-27b'
+const MODEL = 'qwen4-35b-a3b'
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
 
 function createFakeLlama() {

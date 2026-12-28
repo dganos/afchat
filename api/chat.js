@@ -29,7 +29,7 @@ const {
 
 // The app talks ONLY to its own bundled llama-server instances, which the
 // launcher (main.js / start-server.js) starts on private localhost ports:
-//   - LLAMA_PORT (default 11435): chat model (qwen3.8-27b)
+//   - LLAMA_PORT (default 11435): chat model (qwen4-35b-a3b via qwen4-lite by default)
 //   - LLAMA_EMBED_PORT (default 11436): embedding model (bge-m3)
 const LLAMA_PORT = process.env.ARISTO_LLAMA_PORT || '11435'
 const LLAMA_BASE = `http://127.0.0.1:${LLAMA_PORT}`
@@ -62,9 +62,9 @@ const AGENT = (() => {
   }
 })()
 
-// Single chat model pinned by the agent package (qwen3.8-27b via llama-server).
+// Single chat model pinned by the agent package (qwen4-35b-a3b via qwen4-lite by default).
 const currentModel = AGENT?.model?.id || null
-// Flips true once llama-server has loaded the model and primed the system prefix,
+// Flips true once the chat server has loaded the model and primed the system prefix,
 // so the UI shows a boot loader and blocks input until the first question is fast.
 let modelReady = false
 // Set to a human-readable reason when startup/warm-up fails so the UI surfaces it.
@@ -72,6 +72,9 @@ let modelError = null
 
 function memoryHint() {
   try {
+    const engine = String(process.env.ARISTO_ENGINE || AGENT?.model?.engine || '').trim().toLowerCase()
+    // qwen4-lite loads .q4w directly into GPU VRAM and streams .q4t rows on demand (~0 Host RAM).
+    if (engine === 'qwen4-lite' || engine === 'qwen4') return null
     const modelBytes = ggufTotalSize(process.env.ARISTO_MODEL_PATH)
     const free = availableMemory()
     if (modelBytes && free && modelBytes > free) {
@@ -1370,7 +1373,7 @@ server.listen(Number(process.env.ARISTO_API_PORT ?? 3001), () => {
   warmUpModel()
 })
 
-// Warm-up: wait for llama-server to finish loading qwen3.8-27b (/health -> 200),
+// Warm-up: wait for the local chat server (qwen4-lite by default) to finish loading (/health -> 200),
 // then prime the system+tools prompt prefix so the user's FIRST question is fast.
 async function warmUpModel() {
   const sleep = (ms) => new Promise(res => setTimeout(res, ms))
@@ -1381,8 +1384,8 @@ async function warmUpModel() {
       return
     }
     const t0 = Date.now()
-    // 1) Wait (up to ~5 min) for llama-server's /health to return 200.
-    //    llama-server returns 503 while loading weights into RAM/VRAM.
+    // 1) Wait (up to ~5 min) for the chat server's /health to return 200.
+    //    Both qwen4-lite and llama-server return 503 while loading weights into RAM/VRAM.
     let up = false
     for (let i = 0; i < 300 && !up; i++) {
       try {
@@ -1392,7 +1395,12 @@ async function warmUpModel() {
       await sleep(1000)
     }
     if (!up) {
-      modelError = memoryHint() || `llama-server did not become ready. Ensure ${AGENT.model?.file || 'qwen3.8 GGUF'} is in resources/models and check the llama log.`
+      const engine = String(process.env.ARISTO_ENGINE || AGENT?.model?.engine || '').trim().toLowerCase()
+      if (engine === 'qwen4-lite' || engine === 'qwen4') {
+        modelError = `qwen4-lite did not become ready. Ensure tiles-v1-lite-20g.q4w, tiles-v1.q4t, and tokenizer files are in resources/models/qwen4, q4gpu.dll (Windows) / libq4gpu.so (Linux) is built, and Python packages (fastapi, uvicorn, tiktoken, numpy) are installed.`
+      } else {
+        modelError = memoryHint() || `llama-server did not become ready. Ensure ${AGENT.model?.file || 'chat model'} is in resources/models and check the llama log.`
+      }
       console.warn(`[api] warm-up: ${modelError}`)
       return
     }
