@@ -247,7 +247,7 @@ function Invoke-IsolatedPython {
     Remove-Item Env:PYTHONHOME -ErrorAction SilentlyContinue
     if ($PythonPath) { $env:PYTHONPATH = $PythonPath }
     else { Remove-Item Env:PYTHONPATH -ErrorAction SilentlyContinue }
-    & $PythonExe @Arguments
+    & $PythonExe @Arguments | Out-Host
     return $LASTEXITCODE
   } finally {
     foreach ($k in $saved.Keys) {
