@@ -1,0 +1,113 @@
+name: Build Windows Installer
+
+on:
+  workflow_dispatch:
+    inputs:
+      cuda:
+        description: 'CUDA runtime to bundle with llama.cpp'
+        type: choice
+        default: 'cuda-12.4'
+        options:
+          - 'cuda-12.4'
+          - 'cuda-13.5'
+          - 'none'
+      create_release:
+        description: 'Create or update a GitHub Release with the built installer'
+        type: boolean
+        default: false
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows-installer:
+    runs-on: windows-latest
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Build Windows NSIS installer (-SkipModels)
+        shell: pwsh
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+          CUDA_CHOICE: ${{ inputs.cuda || 'cuda-12.4' }}
+        run: |
+          & "$env:GITHUB_WORKSPACE\scripts\build-windows-on-windows.ps1" -SkipModels -Cuda $env:CUDA_CHOICE
+
+      - name: Compute SHA256 and record installer metadata
+        id: meta
+        shell: pwsh
+        run: |
+          $exe = Get-ChildItem -Path "$env:GITHUB_WORKSPACE\dist" -Filter 'Aristo-Setup-*.exe' -File | Select-Object -First 1
+          if (-not $exe) { throw 'Aristo-Setup-*.exe not found in dist/' }
+          $hash = (Get-FileHash -Path $exe.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+          $shaPath = "$($exe.FullName).sha256"
+          $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+          [System.IO.File]::WriteAllText($shaPath, "$hash  $($exe.Name)`n", $utf8NoBom)
+
+          $sizeBytes = $exe.Length
+          $sizeMB = [math]::Round($sizeBytes / 1MB, 2)
+          $pkg = Get-Content -Path "$env:GITHUB_WORKSPACE\package.json" -Raw | ConvertFrom-Json
+          $version = $pkg.version
+
+          "exe_name=$($exe.Name)" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "exe_path=$($exe.FullName)" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "sha_path=$shaPath" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "sha256=$hash" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "size_bytes=$sizeBytes" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "version=$version" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
+          Write-Host "Installer: $($exe.Name)"
+          Write-Host "Size:      $sizeBytes bytes ($sizeMB MB)"
+          Write-Host "SHA256:    $hash"
+
+          @(
+            "## Windows Installer Build"
+            ""
+            "- **File**: ``$($exe.Name)``"
+            "- **Size**: ``$sizeBytes`` bytes ($sizeMB MB)"
+            "- **SHA256**: ``$hash``"
+            "- **CUDA**: ``${{ inputs.cuda || 'cuda-12.4' }}``"
+          ) | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+
+      - name: Upload installer artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Aristo-Windows-Installer-${{ inputs.cuda || 'cuda-12.4' }}
+          path: |
+            dist/Aristo-Setup-*.exe
+            dist/Aristo-Setup-*.exe.sha256
+          retention-days: 30
+          if-no-files-found: error
+
+      - name: Create or update GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v') || inputs.create_release == true
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          EXE_PATH: ${{ steps.meta.outputs.exe_path }}
+          SHA_PATH: ${{ steps.meta.outputs.sha_path }}
+          EXE_NAME: ${{ steps.meta.outputs.exe_name }}
+          SHA256: ${{ steps.meta.outputs.sha256 }}
+          VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          $tag = if ($env:GITHUB_REF -like 'refs/tags/*') { $env:GITHUB_REF.Substring('refs/tags/'.Length) } else { "v$env:VERSION" }
+          $notes = "Windows x64 NSIS installer (no models; includes bundled llama-server + CUDA, qwen4-lite, and Python 3.12 Embeddable runtime).`n`n- **$env:EXE_NAME** SHA256: ``$env:SHA256``"
+          gh release view $tag *> $null
+          if ($LASTEXITCODE -eq 0) {
+            gh release upload $tag $env:EXE_PATH $env:SHA_PATH --clobber
+          } else {
+            gh release create $tag $env:EXE_PATH $env:SHA_PATH --title "Aristo $tag" --notes $notes
+          }
+          if ($LASTEXITCODE -ne 0) { throw "Failed to publish GitHub Release $tag" }

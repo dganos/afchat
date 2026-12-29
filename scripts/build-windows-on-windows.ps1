@@ -56,6 +56,7 @@ param(
 
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'   # IWR's progress bar cripples download speed on PS 5.1
+try { [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12 } catch {}
 
 # -- Paths ---------------------------------------------------------------------
 $Root      = Split-Path -Parent $PSScriptRoot
@@ -204,6 +205,8 @@ function Find-GgufFiles {
 function Resolve-LlamaReleaseTag {
   if ($LlamaTag) { return $LlamaTag }
   $headers = @{ 'User-Agent' = 'aristo-build'; Accept = 'application/vnd.github+json' }
+  $ghToken = if ($env:GITHUB_TOKEN) { $env:GITHUB_TOKEN } elseif ($env:GH_TOKEN) { $env:GH_TOKEN } else { '' }
+  if ($ghToken) { $headers['Authorization'] = "Bearer $ghToken" }
   $rels = Invoke-RestMethod -Uri 'https://api.github.com/repos/ggml-org/llama.cpp/releases?per_page=10' -Headers $headers
   $match = $rels | Where-Object { $_.tag_name -match '^b\d+$' } | Select-Object -First 1
   if (-not $match) { Die 'Could not resolve latest ggml-org/llama.cpp release tag. Pass -LlamaTag explicitly.' }
