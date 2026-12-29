@@ -2,6 +2,7 @@ const path = require('path')
 const { createModelManager } = require('./api/llama-launcher')
 
 const LLAMA_DIR = path.join(__dirname, 'resources', 'llama')
+const PYTHON_DIR = process.env.ARISTO_PYTHON_DIR || path.join(__dirname, 'resources', 'python')
 const MODELS_PATH = process.env.ARISTO_MODELS_DIR || path.join(__dirname, 'resources', 'models')
 const DOCS_PATH = process.env.DOCS_PATH || path.join(__dirname, 'resources', 'documents')
 const AGENT_PKG = process.env.AGENT_PACKAGE || path.join(__dirname, 'packages', 'aristo-agent')
@@ -25,6 +26,7 @@ const modelManager = isExternal ? null : createModelManager({
   modelsDir: MODELS_PATH,
   agentPackagePath: AGENT_PKG,
   engineDir: QWEN4_ENGINE_DIR,
+  pythonDir: PYTHON_DIR,
   dataDir: DATA_DIR,
   chatPort: LLAMA_PORT,
   embedPort: LLAMA_EMBED_PORT,

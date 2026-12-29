@@ -41,6 +41,7 @@ async function waitForPort(url, retries = 40, intervalMs = 500) {
 app.whenReady().then(async () => {
   const modelsDir = process.env.ARISTO_MODELS_DIR || getResourcePath('models')
   const llamaDir = getResourcePath('llama')
+  const pythonDir = process.env.ARISTO_PYTHON_DIR || getResourcePath('python')
   const engineDir = process.env.ARISTO_QWEN4_ENGINE_DIR || (
     app.isPackaged ? getResourcePath('qwen4-lite') : path.join(__dirname, 'engines', 'qwen4-lite')
   )
@@ -65,6 +66,7 @@ app.whenReady().then(async () => {
     modelsDir,
     agentPackagePath: agentPkg,
     engineDir,
+    pythonDir,
     dataDir,
     chatPort: LLAMA_PORT,
     embedPort: LLAMA_EMBED_PORT,

@@ -2,6 +2,7 @@ node_modules/
 .DS_Store
 resources/models/
 resources/llama/
+resources/python/
 .next/
 out/
 dist/
@@ -33,6 +34,7 @@ afchat_lab/*.pdf
 # Model weights are NOT in git — too large for free LFS; obtained per-machine.
 resources/models
 resources/llama
+resources/python
 
 # Generated local embedding caches (bge-m3 vectors) — regenerated on demand
 .embed_cache_*.json

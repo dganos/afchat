@@ -1,14 +1,14 @@
 <#
 .SYNOPSIS
-  Build a Windows x64 air-gapped bundle of Aristo (llama.cpp + qwen3.8-27b + bge-m3), natively ON Windows.
+  Build a Windows x64 air-gapped bundle of Aristo (qwen4-lite + llama.cpp + bundled Python runtime), natively ON Windows.
 
 .DESCRIPTION
   Produces (under dist\):
-    Aristo-Setup-<ver>.exe      NSIS installer with Electron + bundled llama.cpp runtime (llama-server.exe + DLLs)
+    Aristo-Setup-<ver>.exe      NSIS installer with Electron + bundled llama.cpp runtime + bundled Python 3.12 runtime (fastapi, uvicorn, tiktoken, numpy)
     Aristo-Windows-models.zip.partNN  GGUF model files (qwen3.8-27b + bge-m3), unless -SkipModels is set
 
   Or with -Portable:
-    Aristo-Windows-app.zip      code + Electron + llama.cpp runtime (NO models)
+    Aristo-Windows-app.zip      code + Electron + llama.cpp runtime + Python runtime (NO models)
     Aristo-Windows-models.zip   resources\models GGUF files only
 
 .PARAMETER Force
@@ -16,6 +16,12 @@
 
 .PARAMETER RefreshLlama
   Re-download the Windows llama.cpp runtime even if it is cached.
+
+.PARAMETER RefreshPython
+  Re-download and rebuild the bundled Windows Python Embeddable runtime even if it is cached/staged.
+
+.PARAMETER PythonVersion
+  Python 3.12 embeddable version to bundle for qwen4-lite. Default: '3.12.10'.
 
 .PARAMETER Cuda
   NVIDIA CUDA backend to bundle: 'cuda-12.4' (default, includes cudart DLLs),
@@ -38,11 +44,13 @@
 param(
   [switch]$Force,
   [switch]$RefreshLlama,
+  [switch]$RefreshPython,
   [switch]$SkipModels, # Installer only - models ship as standalone GGUF assets
                        # built by scripts/package-model-assets.py.
   [switch]$Portable,   # Build portable app+models zips instead of an NSIS installer
   [ValidateSet('none', 'cuda-12.4', 'cuda-13.5')] [string]$Cuda = 'cuda-12.4',
   [string]$LlamaTag = '',
+  [string]$PythonVersion = '3.12.10',
   [int]$SplitSizeMB = 1900
 )
 
@@ -58,6 +66,7 @@ $Resources = Join-Path $Root 'resources'
 $ModelsDir = Join-Path $Resources 'models'
 $DocsDir   = Join-Path $Resources 'documents'
 $LlamaDir  = Join-Path $Resources 'llama'
+$PythonDir = Join-Path $Resources 'python'
 $PkgDir    = Join-Path $Root 'packages\aristo-agent'
 $AppZip    = Join-Path $Dist 'Aristo-Windows-app.zip'
 $ModelsZip = Join-Path $Dist 'Aristo-Windows-models.zip'
@@ -217,6 +226,89 @@ function Expand-LlamaZip {
   } finally { $zip.Dispose() }
 }
 
+function Invoke-IsolatedPython {
+  param(
+    [Parameter(Mandatory)] [string]   $PythonExe,
+    [Parameter(Mandatory)] [string[]] $Arguments,
+    [string]                          $PythonPath = ''
+  )
+  $saved = @{
+    PYTHONNOUSERSITE = $env:PYTHONNOUSERSITE
+    PYTHONUTF8       = $env:PYTHONUTF8
+    PYTHONHOME       = $env:PYTHONHOME
+    PYTHONPATH       = $env:PYTHONPATH
+  }
+  try {
+    $env:PYTHONNOUSERSITE = '1'
+    $env:PYTHONUTF8       = '1'
+    Remove-Item Env:PYTHONHOME -ErrorAction SilentlyContinue
+    if ($PythonPath) { $env:PYTHONPATH = $PythonPath }
+    else { Remove-Item Env:PYTHONPATH -ErrorAction SilentlyContinue }
+    & $PythonExe @Arguments
+    return $LASTEXITCODE
+  } finally {
+    foreach ($k in $saved.Keys) {
+      if ($null -eq $saved[$k]) { Remove-Item "Env:$k" -ErrorAction SilentlyContinue }
+      else { Set-Item "Env:$k" -Value $saved[$k] }
+    }
+  }
+}
+
+function Test-BundledPython {
+  param(
+    [Parameter(Mandatory)] [string] $PythonExe,
+    [Parameter(Mandatory)] [string] $EngineDir
+  )
+  if (-not (Test-Path $PythonExe)) { return $false }
+  $code = 'import sys, fastapi, uvicorn, tiktoken, numpy; import server.api, server.launch, server.tokenizer, server.q4_engine; print("Python", sys.version.split()[0], "fastapi", fastapi.__version__, "uvicorn", uvicorn.__version__, "tiktoken", tiktoken.__version__, "numpy", numpy.__version__)'
+  $rc = Invoke-IsolatedPython -PythonExe $PythonExe -Arguments @('-c', $code) -PythonPath $EngineDir
+  return ($rc -eq 0)
+}
+
+function Enable-EmbeddableSitePackages {
+  param([Parameter(Mandatory)] [string] $Dir)
+  $pth = Get-ChildItem -Path $Dir -Filter 'python*._pth' -File | Select-Object -First 1
+  if (-not $pth) { Die "No python*._pth file found in $Dir" }
+  $lines = [System.IO.File]::ReadAllLines($pth.FullName)
+  $out = New-Object System.Collections.Generic.List[string]
+  $hasSitePackages = $false
+  $hasImportSite = $false
+  foreach ($line in $lines) {
+    $trimmed = $line.Trim()
+    if ($trimmed -eq 'Lib\site-packages') { $hasSitePackages = $true }
+    if ($trimmed -eq '#import site' -or $trimmed -eq 'import site') {
+      if (-not $hasSitePackages) {
+        $out.Add('Lib\site-packages')
+        $hasSitePackages = $true
+      }
+      $out.Add('import site')
+      $hasImportSite = $true
+      continue
+    }
+    $out.Add($line)
+  }
+  if (-not $hasSitePackages) { $out.Add('Lib\site-packages') }
+  if (-not $hasImportSite) { $out.Add('import site') }
+  # Write UTF-8 WITHOUT BOM (PowerShell 5.1 Set-Content -Encoding UTF8 emits a BOM that breaks ._pth).
+  $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+  [System.IO.File]::WriteAllText($pth.FullName, (($out -join "`r`n") + "`r`n"), $utf8NoBom)
+
+  # Embeddable Python with ._pth ignores PYTHONPATH and cwd; add a sitecustomize.py
+  # in Lib\site-packages so Aristo's isolated PYTHONPATH (qwen4-lite engine dir) is honored.
+  $sitePkg = Join-Path $Dir 'Lib\site-packages'
+  New-Item -ItemType Directory -Force -Path $sitePkg | Out-Null
+  $siteCustomize = @(
+    'import os, sys'
+    '_pp = os.environ.get("PYTHONPATH", "")'
+    'if _pp:'
+    '    for _p in reversed(_pp.split(os.pathsep)):'
+    '        if _p and _p not in sys.path:'
+    '            sys.path.insert(0, _p)'
+  ) -join "`r`n"
+  [System.IO.File]::WriteAllText((Join-Path $sitePkg 'sitecustomize.py'), ($siteCustomize + "`r`n"), $utf8NoBom)
+  Ok "patched $($pth.Name) (enabled Lib\site-packages + import site + sitecustomize.py)"
+}
+
 # -- Pre-flight ----------------------------------------------------------------
 if ($env:OS -ne 'Windows_NT') { Die 'This script must run on Windows. For a macOS cross-build use scripts/build-windows.sh.' }
 foreach ($exe in 'node', 'npm', 'npx') {
@@ -263,10 +355,10 @@ if (-not $SkipModels -and $shipFiles.Count -eq 0) {
 }
 
 $tag = Resolve-LlamaReleaseTag
-Info "Build plan: runtime='llama.cpp $tag ($Cuda)', model='$modelId', embed='$embedId', docs='$DocsDir', out='$Dist'"
+Info "Build plan: runtime='llama.cpp $tag ($Cuda)', python='$PythonVersion-embed-amd64', model='$modelId', embed='$embedId', docs='$DocsDir', out='$Dist'"
 
 # -- 1. Windows llama.cpp runtime ----------------------------------------------
-Info '[1/5] Preparing Windows llama.cpp runtime'
+Info '[1/6] Preparing Windows llama.cpp runtime'
 $binAsset = if ($Cuda -eq 'none') { "llama-$tag-bin-win-cpu-x64.zip" } else { "llama-$tag-bin-win-$Cuda-x64.zip" }
 $binUrl   = "https://github.com/ggml-org/llama.cpp/releases/download/$tag/$binAsset"
 $binZip   = Join-Path $CacheDir $binAsset
@@ -301,25 +393,79 @@ if (-not (Test-Path (Join-Path $LlamaDir 'llama-server.exe'))) {
 $dllCount = (Get-ChildItem -Path $LlamaDir -Filter '*.dll' -ErrorAction SilentlyContinue).Count
 Ok ("llama-server runtime: {0}, {1} DLLs ({2})" -f (Get-SizeStr (Join-Path $LlamaDir 'llama-server.exe')), $dllCount, $Cuda)
 
-# -- 2. Install dependencies (pulls the Windows canvas binary) ------------------
-Info '[2/5] npm install (fetches @napi-rs/canvas-win32-x64-msvc)'
+# -- 2. Bundled Windows Python Embeddable runtime (qwen4-lite) -----------------
+Info "[2/6] Preparing bundled Windows Python $PythonVersion runtime (qwen4-lite)"
+$pyExe        = Join-Path $PythonDir 'python.exe'
+$q4EngineDir  = Join-Path $Root 'engines\qwen4-lite'
+$pyZipName    = "python-$PythonVersion-embed-amd64.zip"
+$pyUrl        = "https://www.python.org/ftp/python/$PythonVersion/$pyZipName"
+$pyZip        = Join-Path $CacheDir $pyZipName
+$getPipUrl    = 'https://bootstrap.pypa.io/get-pip.py'
+$getPipFile   = Join-Path $CacheDir 'get-pip.py'
+$pipCacheDir  = Join-Path $CacheDir 'pip-cache'
+$pyDeps       = @('fastapi', 'uvicorn', 'tiktoken', 'numpy')
+
+if (-not $RefreshPython -and (Test-BundledPython -PythonExe $pyExe -EngineDir $q4EngineDir)) {
+  Ok "reusing staged Python runtime at $PythonDir (pass -RefreshPython to rebuild)"
+} else {
+  if ($RefreshPython -or -not (Test-Path $pyZip)) {
+    Ok "downloading $pyUrl"
+    Invoke-WebRequest -Uri $pyUrl -OutFile $pyZip
+  } else {
+    Ok "using cached $pyZip"
+  }
+  if ($RefreshPython -or -not (Test-Path $getPipFile)) {
+    Ok "downloading $getPipUrl"
+    Invoke-WebRequest -Uri $getPipUrl -OutFile $getPipFile
+  } else {
+    Ok "using cached $getPipFile"
+  }
+
+  if (Test-Path $PythonDir) { Remove-Item $PythonDir -Recurse -Force }
+  New-Item -ItemType Directory -Force -Path $PythonDir | Out-Null
+  Add-Type -AssemblyName System.IO.Compression.FileSystem | Out-Null
+  [System.IO.Compression.ZipFile]::ExtractToDirectory($pyZip, $PythonDir)
+  if (-not (Test-Path $pyExe)) { Die "python.exe was not extracted from $pyZip" }
+
+  Enable-EmbeddableSitePackages -Dir $PythonDir
+  New-Item -ItemType Directory -Force -Path (Join-Path $PythonDir 'Lib\site-packages'), $pipCacheDir | Out-Null
+
+  Ok 'bootstrapping pip into embeddable Python'
+  $rc = Invoke-IsolatedPython -PythonExe $pyExe -Arguments @($getPipFile, '--no-warn-script-location')
+  if ($rc -ne 0) { Die "get-pip.py failed with exit code $rc" }
+
+  Ok ("installing qwen4-lite dependencies: {0}" -f ($pyDeps -join ', '))
+  $pipArgs = @('-m', 'pip', 'install', '--prefer-binary', '--no-warn-script-location', '--cache-dir', $pipCacheDir) + $pyDeps
+  $rc = Invoke-IsolatedPython -PythonExe $pyExe -Arguments $pipArgs
+  if ($rc -ne 0) { Die "pip install failed with exit code $rc" }
+
+  Ok 'running bundled Python smoke test'
+  if (-not (Test-BundledPython -PythonExe $pyExe -EngineDir $q4EngineDir)) {
+    Die 'Bundled Python smoke test failed (fastapi, uvicorn, tiktoken, numpy, server.*).'
+  }
+}
+$pySizeMB = [math]::Round(((Get-ChildItem -Path $PythonDir -Recurse -File | Measure-Object -Property Length -Sum).Sum / 1MB), 1)
+Ok ("bundled Python runtime ready: {0} MB total" -f $pySizeMB)
+
+# -- 3. Install dependencies (pulls the Windows canvas binary) ------------------
+Info '[3/6] npm install (fetches @napi-rs/canvas-win32-x64-msvc)'
 Push-Location $Root
 try {
   npm install --no-audit --no-fund
   if ($LASTEXITCODE -ne 0) { Die 'npm install failed.' }
 
-  # -- 3. Next.js static export + electron-builder ----------------------------
-  Info '[3/5] next build'
+  # -- 4. Next.js static export + electron-builder ----------------------------
+  Info '[4/6] next build'
   npx next build
   if ($LASTEXITCODE -ne 0) { Die 'next build failed.' }
 
   Initialize-WinCodeSignCache
   if (Test-Path $Unpacked) { Remove-Item $Unpacked -Recurse -Force }
   if ($Portable) {
-    Info '[4/5] electron-builder --win --x64 --dir (portable)'
+    Info '[5/6] electron-builder --win --x64 --dir (portable)'
     npx electron-builder --win --x64 --dir
   } else {
-    Info '[4/5] electron-builder --win --x64 (NSIS installer)'
+    Info '[5/6] electron-builder --win --x64 (NSIS installer)'
     Get-ChildItem $Dist -Filter 'Aristo-Setup-*.exe' -ErrorAction SilentlyContinue | Remove-Item -Force
     npx electron-builder --win --x64
   }
@@ -339,10 +485,20 @@ Ok ("app.asar present: {0}" -f (Get-SizeStr $asar))
 $bundledLlama = Join-Path $Unpacked 'resources\llama\llama-server.exe'
 if (-not (Test-Path $bundledLlama)) { Die 'resources\llama\llama-server.exe missing from the bundle.' }
 Ok ("bundled llama-server.exe present: {0}" -f (Get-SizeStr $bundledLlama))
+$bundledPython = Join-Path $Unpacked 'resources\python\python.exe'
+if (-not (Test-Path $bundledPython)) { Die 'resources\python\python.exe missing from the bundle.' }
+$bundledQ4Engine = Join-Path $Unpacked 'resources\qwen4-lite'
+if (-not (Test-Path (Join-Path $bundledQ4Engine 'server\launch.py'))) {
+  Die 'resources\qwen4-lite\server\launch.py missing from the bundle.'
+}
+if (-not (Test-BundledPython -PythonExe $bundledPython -EngineDir $bundledQ4Engine)) {
+  Die 'Packaged resources\python\python.exe failed qwen4-lite import smoke test.'
+}
+Ok ("bundled python.exe present & verified: {0}" -f (Get-SizeStr $bundledPython))
 
-# -- 4. Zip: app + GGUF models, split for GitHub's 2 GB/file limit ------------
+# -- 6. Zip: app + GGUF models, split for GitHub's 2 GB/file limit ------------
 if ($Portable) {
-  Info '[5/5] Creating portable zip(s)'
+  Info '[6/6] Creating portable zip(s)'
   Ok 'app zip (no models)...'
   New-StoredZip -OutFile $AppZip -SourceDir $Unpacked -ArcPrefix 'win-unpacked'
   Ok ("{0}  ({1})" -f (Split-Path $AppZip -Leaf), (Get-SizeStr $AppZip))
@@ -363,7 +519,7 @@ if ($Portable) {
   if (-not $SkipModels) { Ok ("{0}  ({1})" -f $ModelsZip, (Get-SizeStr $ModelsZip)) }
 }
 else {
-  Info '[5/5] Building model parts for the installer'
+  Info '[6/6] Building model parts for the installer'
   $setup = Get-ChildItem $Dist -Filter 'Aristo-Setup-*.exe' -ErrorAction SilentlyContinue | Select-Object -First 1
   if (-not $setup) { Die 'NSIS installer (Aristo-Setup-*.exe) was not produced.' }
   Ok ("installer: {0}  ({1})" -f $setup.Name, (Get-SizeStr $setup.FullName))

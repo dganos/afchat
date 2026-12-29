@@ -251,17 +251,80 @@ function findExternalLibrary({ resolvedEngineDir, bundledLibSource, env = proces
   return null
 }
 
-function resolvePythonBin(resolvedEngineDir, env = process.env, platform = process.platform) {
-  if (env.ARISTO_QWEN4_PYTHON) return env.ARISTO_QWEN4_PYTHON
+function resolvePythonRuntime(engineOrOpts, envArg, platformArg) {
+  let opts
+  if (engineOrOpts && typeof engineOrOpts === 'object') {
+    opts = engineOrOpts
+  } else {
+    opts = { engineDir: engineOrOpts, env: envArg, platform: platformArg }
+  }
+  const env = opts.env || process.env
+  const platform = opts.platform || process.platform
+  const resolvedEngineDir = opts.engineDir
+    || env.ARISTO_QWEN4_ENGINE_DIR
+    || path.join(__dirname, '..', 'engines', 'qwen4-lite')
+  const repoRoot = opts.repoRoot || path.join(__dirname, '..')
+  const resourcesPath = opts.resourcesPath !== undefined
+    ? opts.resourcesPath
+    : (typeof process.resourcesPath === 'string' ? process.resourcesPath : null)
+
+  // 1. Explicit env override always wins
+  const envOverride = typeof env.ARISTO_QWEN4_PYTHON === 'string' ? env.ARISTO_QWEN4_PYTHON.trim() : ''
+  if (envOverride) {
+    return { pythonBin: envOverride, isBundled: false, source: 'env' }
+  }
+
+  // 2. Bundled self-contained Python runtime:
+  //    a) explicit pythonDir / ARISTO_PYTHON_DIR
+  //    b) packaged Electron <resourcesPath>/python
+  //    c) dev workspace <repoRoot>/resources/python
+  const bundledDirs = []
+  if (opts.pythonDir) bundledDirs.push(opts.pythonDir)
+  if (env.ARISTO_PYTHON_DIR) bundledDirs.push(env.ARISTO_PYTHON_DIR)
+  if (resourcesPath) bundledDirs.push(path.join(resourcesPath, 'python'))
+  bundledDirs.push(path.join(repoRoot, 'resources', 'python'))
+
+  const seen = new Set()
+  for (const dir of bundledDirs) {
+    if (!dir) continue
+    const norm = path.resolve(dir)
+    if (seen.has(norm)) continue
+    seen.add(norm)
+    const candidates = platform === 'win32'
+      ? [path.join(norm, 'python.exe')]
+      : [path.join(norm, 'bin', 'python3'), path.join(norm, 'bin', 'python')]
+    for (const cand of candidates) {
+      if (fs.existsSync(cand)) {
+        return { pythonBin: cand, isBundled: true, source: 'bundled' }
+      }
+    }
+  }
+
+  // 3. Engine-local .venv (dev convenience)
   const venvPy = platform === 'win32'
     ? path.join(resolvedEngineDir, '.venv', 'Scripts', 'python.exe')
     : path.join(resolvedEngineDir, '.venv', 'bin', 'python')
-  return fs.existsSync(venvPy) ? venvPy : (platform === 'win32' ? 'python' : 'python3')
+  if (fs.existsSync(venvPy)) {
+    return { pythonBin: venvPy, isBundled: false, source: 'venv' }
+  }
+
+  // 4. System PATH fallback
+  return {
+    pythonBin: platform === 'win32' ? 'python' : 'python3',
+    isBundled: false,
+    source: 'system',
+  }
+}
+
+function resolvePythonBin(resolvedEngineDir, env = process.env, platform = process.platform) {
+  return resolvePythonRuntime({ engineDir: resolvedEngineDir, env, platform }).pythonBin
 }
 
 function scanModelsCatalog({
   modelsDir,
   engineDir = null,
+  pythonDir = null,
+  resourcesPath = undefined,
   llamaBin = null,
   assembleDir = null,
   env = process.env,
@@ -271,7 +334,15 @@ function scanModelsCatalog({
     || env.ARISTO_QWEN4_ENGINE_DIR
     || path.join(__dirname, '..', 'engines', 'qwen4-lite')
   const libFileName = platform === 'win32' ? 'q4gpu.dll' : 'libq4gpu.so'
-  const pythonBin = resolvePythonBin(resolvedEngineDir, env, platform)
+  const pyRuntime = resolvePythonRuntime({
+    engineDir: resolvedEngineDir,
+    pythonDir,
+    resourcesPath,
+    env,
+    platform,
+  })
+  const pythonBin = pyRuntime.pythonBin
+  const pythonIsBundled = pyRuntime.isBundled
   const hasLlamaBin = !!(llamaBin && fs.existsSync(llamaBin))
 
   if (!modelsDir || !fs.existsSync(modelsDir)) {
@@ -347,6 +418,7 @@ function scanModelsCatalog({
       hasDflash2: !!dflash2,
       engineDir: resolvedEngineDir,
       pythonBin,
+      pythonIsBundled,
       libraryPath,
       bundledLibSource: localLib && localLib !== null ? localLib : null,
       modelDir: q4.root,
@@ -619,4 +691,6 @@ module.exports = {
   ensureModelAssembled,
   ensureEmbedAssembled,
   serializeCatalog,
+  resolvePythonRuntime,
+  resolvePythonBin,
 }

@@ -33,11 +33,27 @@ function buildRuntimeEnv(binDir) {
   return env
 }
 
-function buildQwen4Env(engineDir) {
-  const env = { ...process.env }
-  const sep = path.delimiter
-  env.PYTHONPATH = env.PYTHONPATH ? `${engineDir}${sep}${env.PYTHONPATH}` : engineDir
+function buildQwen4Env(engineDir, {
+  pythonBin = null,
+  isBundled = false,
+  env: baseEnv = process.env,
+  platform = process.platform,
+} = {}) {
+  const env = { ...baseEnv }
+  const sep = platform === 'win32' ? ';' : ':'
   env.PYTHONUNBUFFERED = '1'
+  if (isBundled) {
+    env.PYTHONPATH = engineDir
+    env.PYTHONNOUSERSITE = '1'
+    env.PYTHONUTF8 = '1'
+    delete env.PYTHONHOME
+    if (platform === 'win32' && pythonBin) {
+      const pyDir = path.dirname(pythonBin)
+      env.PATH = env.PATH ? `${pyDir};${env.PATH}` : pyDir
+    }
+  } else {
+    env.PYTHONPATH = env.PYTHONPATH ? `${engineDir}${sep}${env.PYTHONPATH}` : engineDir
+  }
   // Safe defaults for 32 GB RAM hosts (e.g. HP Z4 G4 Windows): stream 4 KB rows on demand (~0 Host RAM).
   if (env.Q4_MMAP_TABLES === undefined) env.Q4_MMAP_TABLES = '0'
   if (env.Q4_POPULATE_TABLES === undefined) env.Q4_POPULATE_TABLES = '0'
@@ -96,7 +112,15 @@ function resolveFileOrExt(dir, configuredName, ext) {
   return findFirstByExt(dir, ext)
 }
 
-function resolveQwen4Artifacts({ modelsDir, engineDir, pkg, env = process.env, platform = process.platform }) {
+function resolveQwen4Artifacts({
+  modelsDir,
+  engineDir,
+  pythonDir = null,
+  resourcesPath = undefined,
+  pkg,
+  env = process.env,
+  platform = process.platform,
+}) {
   const resolvedEngineDir = engineDir
     || env.ARISTO_QWEN4_ENGINE_DIR
     || path.join(__dirname, '..', 'engines', 'qwen4-lite')
@@ -131,13 +155,13 @@ function resolveQwen4Artifacts({ modelsDir, engineDir, pkg, env = process.env, p
     libraryPath = libCandidates.find(p => fs.existsSync(p)) || null
   }
 
-  let pythonBin = env.ARISTO_QWEN4_PYTHON || null
-  if (!pythonBin) {
-    const venvPy = platform === 'win32'
-      ? path.join(resolvedEngineDir, '.venv', 'Scripts', 'python.exe')
-      : path.join(resolvedEngineDir, '.venv', 'bin', 'python')
-    pythonBin = fs.existsSync(venvPy) ? venvPy : (platform === 'win32' ? 'python' : 'python3')
-  }
+  const pyRuntime = resolvePythonRuntime({
+    engineDir: resolvedEngineDir,
+    pythonDir,
+    resourcesPath,
+    env,
+    platform,
+  })
 
   return {
     engineDir: resolvedEngineDir,
@@ -147,7 +171,8 @@ function resolveQwen4Artifacts({ modelsDir, engineDir, pkg, env = process.env, p
     dflash2Path,
     encoderPath,
     libraryPath,
-    pythonBin,
+    pythonBin: pyRuntime.pythonBin,
+    pythonIsBundled: pyRuntime.isBundled,
   }
 }
 
@@ -244,6 +269,7 @@ function startLlamaServers({
   modelsDir,
   agentPackagePath,
   engineDir = null,
+  pythonDir = null,
   chatPort = process.env.ARISTO_LLAMA_PORT || '11435',
   embedPort = process.env.ARISTO_LLAMA_EMBED_PORT || '11436',
   onLog = null,
@@ -280,7 +306,7 @@ function startLlamaServers({
   if (engineMode === 'external') {
     console.log(`[chat] skipped (ARISTO_ENGINE=external; external server expected on 127.0.0.1:${chatPort})`)
   } else if (engineMode === 'qwen4-lite' || engineMode === 'qwen4') {
-    const art = resolveQwen4Artifacts({ modelsDir, engineDir, pkg })
+    const art = resolveQwen4Artifacts({ modelsDir, engineDir, pythonDir, pkg })
     chatModelPath = art.weightsPath
     const missing = []
     if (!art.libraryPath) missing.push(process.platform === 'win32' ? 'q4gpu.dll' : 'libq4gpu.so')
@@ -305,7 +331,10 @@ function startLlamaServers({
       console.log(`[qwen4-lite] starting ${art.pythonBin} ${q4Args.join(' ')}`)
       chatProc = spawnServer(art.pythonBin, q4Args, 'qwen4-lite', onLog, {
         cwd: art.engineDir,
-        env: buildQwen4Env(art.engineDir),
+        env: buildQwen4Env(art.engineDir, {
+          pythonBin: art.pythonBin,
+          isBundled: art.pythonIsBundled,
+        }),
       })
     }
   } else {
@@ -386,6 +415,7 @@ const {
   ensureModelAssembled,
   ensureEmbedAssembled,
   serializeCatalog,
+  resolvePythonRuntime,
 } = require('./model-catalog')
 
 function spawnEmbedServer({ bin, embedModelPath, embedPort, embedGpuLayers, numThread, alias, onLog }) {
@@ -422,6 +452,7 @@ function createModelManager({
   modelsDir,
   agentPackagePath,
   engineDir = null,
+  pythonDir = null,
   dataDir = null,
   chatPort = process.env.ARISTO_LLAMA_PORT || '11435',
   embedPort = process.env.ARISTO_LLAMA_EMBED_PORT || '11436',
@@ -491,6 +522,7 @@ function createModelManager({
     state.catalog = scanModelsCatalog({
       modelsDir,
       engineDir,
+      pythonDir,
       llamaBin: bin,
       assembleDir,
     })
@@ -607,7 +639,10 @@ function createModelManager({
         console.log(`[qwen4-lite] starting ${target.pythonBin} ${q4Args.join(' ')}`)
         state.chatProc = spawnServer(target.pythonBin, q4Args, 'qwen4-lite', onLog, {
           cwd: target.engineDir,
-          env: buildQwen4Env(target.engineDir),
+          env: buildQwen4Env(target.engineDir, {
+            pythonBin: target.pythonBin,
+            isBundled: target.pythonIsBundled,
+          }),
         })
       } else {
         process.env.ARISTO_MODEL_PATH = resolved.ggufPath
@@ -723,6 +758,8 @@ module.exports = {
   createModelManager,
   buildChatServerArgs,
   buildQwen4ServerArgs,
+  buildQwen4Env,
   resolveQwen4Artifacts,
+  resolvePythonRuntime,
   defaultKvCacheType,
 }
