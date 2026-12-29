@@ -466,11 +466,11 @@ try {
   if (Test-Path $Unpacked) { Remove-Item $Unpacked -Recurse -Force }
   if ($Portable) {
     Info '[5/6] electron-builder --win --x64 --dir (portable)'
-    npx electron-builder --win --x64 --dir
+    npx electron-builder --win --x64 --dir --publish never
   } else {
     Info '[5/6] electron-builder --win --x64 (NSIS installer)'
     Get-ChildItem $Dist -Filter 'Aristo-Setup-*.exe' -ErrorAction SilentlyContinue | Remove-Item -Force
-    npx electron-builder --win --x64
+    npx electron-builder --win --x64 --publish never
   }
   if ($LASTEXITCODE -ne 0) { Die 'electron-builder failed.' }
 } finally { Pop-Location }

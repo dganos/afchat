@@ -67,14 +67,6 @@
       "icon": "build/icon.ico",
       "extraResources": [
         {
-          "from": "resources/llama",
-          "to": "llama"
-        },
-        {
-          "from": "engines/qwen4-lite/server",
-          "to": "qwen4-lite/server"
-        },
-        {
           "from": "resources/python",
           "to": "python"
         },
