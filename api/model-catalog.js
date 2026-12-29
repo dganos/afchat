@@ -17,6 +17,7 @@ const IGNORE_DIRS = new Set(['.assembled', 'assembled-models', '_staging', 'node
 const TOKENIZER_NAMES = new Set(['tiktoken.model', 'tokenizer_config.json', 'encoding_qwen4.py'])
 const PART_RE = /^(.+)\.part(\d+)$/i
 const BATCH_RE = /^batch_\d+$/i
+const FLAT_HALBANA_RE = /^(qwen4|qwen3\.8|gemma4)__(batch_\d+)__(.+)$/i
 const NATIVE_SHARD_RE = /^(.*)-(\d{5})-of-(\d{5})\.gguf$/i
 const STREAM_CHUNK_BYTES = 8 * 1024 * 1024 // 8 MiB
 
@@ -320,6 +321,51 @@ function resolvePythonBin(resolvedEngineDir, env = process.env, platform = proce
   return resolvePythonRuntime({ engineDir: resolvedEngineDir, env, platform }).pythonBin
 }
 
+function organizeFlatHalbanaFiles(modelsDir) {
+  const result = { moved: 0, skipped: 0 }
+  if (!modelsDir || !fs.existsSync(modelsDir)) return result
+  let entries
+  try { entries = fs.readdirSync(modelsDir, { withFileTypes: true }) } catch { return result }
+  for (const e of entries) {
+    if (!e.isFile()) continue
+    const m = e.name.match(FLAT_HALBANA_RE)
+    if (!m) continue
+    const modelName = m[1].toLowerCase()
+    const batchName = m[2].toLowerCase()
+    const filename = m[3]
+    if (!filename || filename.includes('/') || filename.includes('\\') || filename === '.' || filename === '..') {
+      continue
+    }
+    const srcPath = path.join(modelsDir, e.name)
+    const dstDir = path.join(modelsDir, modelName, batchName)
+    const dstPath = path.join(dstDir, filename)
+    try {
+      const srcStat = safeStat(srcPath)
+      if (!srcStat) continue
+      const dstStat = safeStat(dstPath)
+      if (dstStat && dstStat.size === srcStat.size) {
+        result.skipped++
+        continue
+      }
+      fs.mkdirSync(dstDir, { recursive: true })
+      try {
+        fs.renameSync(srcPath, dstPath)
+      } catch (err) {
+        if (err && err.code === 'EXDEV') {
+          fs.copyFileSync(srcPath, dstPath)
+          fs.unlinkSync(srcPath)
+        } else {
+          throw err
+        }
+      }
+      result.moved++
+    } catch {
+      // Non-fatal (e.g. read-only modelsDir); leave file in place and continue scanning.
+    }
+  }
+  return result
+}
+
 function scanModelsCatalog({
   modelsDir,
   engineDir = null,
@@ -348,6 +394,8 @@ function scanModelsCatalog({
   if (!modelsDir || !fs.existsSync(modelsDir)) {
     return { models: [], embed: null }
   }
+
+  organizeFlatHalbanaFiles(modelsDir)
 
   const allFiles = walkFiles(modelsDir)
   const manifestsByRoot = loadManifests(allFiles, modelsDir)
@@ -693,4 +741,5 @@ module.exports = {
   serializeCatalog,
   resolvePythonRuntime,
   resolvePythonBin,
+  organizeFlatHalbanaFiles,
 }

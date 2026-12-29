@@ -1,21 +1,39 @@
 ; Custom install step for Aristo.
 ;
-; The model store (~5 GB) is NOT bundled inside this installer (that would make a
-; 5 GB .exe that can't be uploaded to GitHub Releases, 2 GB/file limit). Instead it
-; ships next to the installer as split parts:
-;     Aristo-Setup-<ver>.exe
-;     Aristo-Windows-models.zip.part00, .part01, ...
-; At install time we concatenate the parts (copy /b, in name order) back into the
-; original zip and extract it into <install>\resources\models using the tar.exe that
-; ships with Windows 10/11. No NSIS plugin or admin rights required.
+; Model weights are NOT embedded inside Aristo-Setup-<ver>.exe (GitHub Releases
+; enforces a 2 GB per-file limit). Instead, model assets can sit next to the
+; installer ($EXEDIR) in either format:
+;   1. Flat GitHub Release halbana files:
+;        <model>__<batch>__<filename>
+;      e.g. qwen4__batch_01__tiles-v1-lite-20g.q4w.part00
+;      Moved automatically into $INSTDIR\resources\models\<model>\<batch>\<filename>
+;      by the bundled restore-halbana.ps1 (instant on same NTFS volume).
+;   2. Legacy split model zip:
+;        Aristo-Windows-models.zip.part00, .part01, ...
+;      Reassembled and extracted into $INSTDIR\resources\models via tar.exe.
+;
+; If no model files are present next to the installer, installation completes
+; cleanly without a blocking dialog; users can place model files (nested or
+; flat prefixed) in $INSTDIR\resources\models afterwards.
 
 !macro customInstall
-  IfFileExists "$EXEDIR\Aristo-Windows-models.zip.part00" 0 noParts
-    DetailPrint "Assembling Aristo model from split parts..."
+  CreateDirectory "$INSTDIR\resources\models"
+
+  ; 1. Restore any flat GitHub Release halbana files sitting next to the installer
+  IfFileExists "$INSTDIR\resources\restore-halbana.ps1" 0 checkLegacyZip
+    DetailPrint "Checking $EXEDIR for Aristo model files..."
+    nsExec::ExecToLog '"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -ExecutionPolicy Bypass -File "$INSTDIR\resources\restore-halbana.ps1" -SourceDir "$EXEDIR" -DestDir "$INSTDIR\resources\models" -Quiet'
+    Pop $0
+    StrCmp $0 "0" checkLegacyZip
+      DetailPrint "Aristo: restore-halbana.ps1 exited with code $0 (you can re-run resources\restore-halbana.bat later)."
+
+  checkLegacyZip:
+  ; 2. Legacy Aristo-Windows-models.zip.partNN support (if present next to installer)
+  IfFileExists "$EXEDIR\Aristo-Windows-models.zip.part00" 0 done
+    DetailPrint "Assembling Aristo model from legacy split zip parts..."
     nsExec::ExecToLog 'cmd /c copy /b "$EXEDIR\Aristo-Windows-models.zip.part*" "$PLUGINSDIR\models.zip"'
     Pop $0
     IfFileExists "$PLUGINSDIR\models.zip" 0 mergeFailed
-    CreateDirectory "$INSTDIR\resources\models"
     IfFileExists "$SYSDIR\tar.exe" 0 noTar
       DetailPrint "Extracting model into $INSTDIR\resources\models (this can take a few minutes)..."
       nsExec::ExecToLog '"$SYSDIR\tar.exe" -xf "$PLUGINSDIR\models.zip" -C "$INSTDIR\resources\models"'
@@ -23,15 +41,14 @@
       Delete "$PLUGINSDIR\models.zip"
       IfFileExists "$INSTDIR\resources\models\*.gguf" done extractFailed
     extractFailed:
-      MessageBox MB_ICONEXCLAMATION "Aristo: model extraction failed. The app will start without a model until resources\models is populated."
+      DetailPrint "Aristo: legacy model extraction failed."
       Goto done
     noTar:
-      MessageBox MB_ICONEXCLAMATION "Aristo: Windows tar.exe was not found, so the model could not be extracted automatically. Windows 10 (1803+) or 11 is required."
+      DetailPrint "Aristo: Windows tar.exe was not found; skipping legacy zip extraction."
       Goto done
     mergeFailed:
-      MessageBox MB_ICONEXCLAMATION "Aristo: could not assemble the model parts. Make sure all Aristo-Windows-models.zip.partNN files are in the same folder as this installer."
+      DetailPrint "Aristo: could not assemble legacy model zip parts."
       Goto done
-  noParts:
-    MessageBox MB_ICONEXCLAMATION "Aristo model parts were not found next to the installer.$\r$\nKeep the Aristo-Windows-models.zip.partNN files in the SAME folder as this installer, then run it again.$\r$\nThe app is installed but will have no model until then."
+
   done:
 !macroend

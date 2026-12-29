@@ -77,6 +77,14 @@
         {
           "from": "resources/python",
           "to": "python"
+        },
+        {
+          "from": "scripts/restore-halbana.ps1",
+          "to": "restore-halbana.ps1"
+        },
+        {
+          "from": "scripts/restore-halbana.bat",
+          "to": "restore-halbana.bat"
         }
       ]
     },
@@ -89,7 +97,8 @@
       "installerIcon": "build/icon.ico",
       "uninstallerIcon": "build/icon.ico",
       "uninstallDisplayName": "Aristo",
-      "artifactName": "Aristo-Setup-${version}.${ext}"
+      "artifactName": "Aristo-Setup-${version}.${ext}",
+      "include": "build/installer.nsh"
     },
     "mac": {
       "target": "dmg"
