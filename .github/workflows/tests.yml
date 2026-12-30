@@ -1,0 +1,34 @@
+name: Tests
+
+on:
+  pull_request:
+  push:
+    branches: ['**']
+
+permissions:
+  contents: read
+
+jobs:
+  node:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: npm
+      - run: npm ci --ignore-scripts --no-audit --no-fund
+      - run: node --test api/*.test.js
+
+  restore-models:
+    runs-on: windows-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Windows PowerShell 5.1 (used by the installer)
+        shell: cmd
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File scripts\restore-halbana.test.ps1 -OtherVolume "%GITHUB_WORKSPACE%"
+      - name: PowerShell 7
+        shell: cmd
+        run: pwsh -NoProfile -ExecutionPolicy Bypass -File scripts\restore-halbana.test.ps1 -OtherVolume "%GITHUB_WORKSPACE%"

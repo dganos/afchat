@@ -1103,9 +1103,10 @@ const server = http.createServer(async (req, res) => {
   if (req.method === 'GET' && req.url === '/memory') {
     const total = os.totalmem()
     const free = availableMemory()
-    const loaded = modelReady
-      ? ggufTotalSize(process.env.ARISTO_MODEL_PATH) + ggufTotalSize(process.env.ARISTO_EMBED_MODEL_PATH)
-      : 0
+    // qwen4-lite keeps its weights in GPU memory, so they are not part of the RAM meter.
+    const engine = activeEngineName()
+    const chatBytes = (engine === 'qwen4-lite' || engine === 'qwen4') ? 0 : ggufTotalSize(process.env.ARISTO_MODEL_PATH)
+    const loaded = modelReady ? chatBytes + ggufTotalSize(process.env.ARISTO_EMBED_MODEL_PATH) : 0
     res.writeHead(200, { 'Content-Type': 'application/json' })
     res.end(JSON.stringify({ total, free, used: total - free, loaded }))
     return
@@ -1530,6 +1531,12 @@ async function warmUpModel(gen = ++warmUpGen) {
     let up = false
     for (let i = 0; i < 300 && !up; i++) {
       if (gen !== warmUpGen) return
+      const crashed = modelManager?.getStatus().error
+      if (crashed) {
+        modelError = crashed
+        console.warn(`[api] warm-up: ${modelError}`)
+        return
+      }
       try {
         const h = await fetch(`${LLAMA_BASE}/health`)
         if (h.ok) { up = true; break }
@@ -1540,7 +1547,7 @@ async function warmUpModel(gen = ++warmUpGen) {
     if (!up) {
       const engine = activeEngineName()
       if (engine === 'qwen4-lite' || engine === 'qwen4') {
-        modelError = `qwen4-lite did not become ready. Ensure tiles-v1-lite-20g.q4w, tiles-v1.q4t, and tokenizer files are in resources/models/qwen4, q4gpu.dll (Windows) / libq4gpu.so (Linux) is built, and Python packages (fastapi, uvicorn, tiktoken, numpy) are installed.`
+        modelError = `qwen4-lite did not become ready. Ensure tiles-v1-lite-20g.q4w, tiles-v1.q4t, tokenizer files and q4gpu.dll (Windows) / libq4gpu.so (Linux) are in resources/models/qwen4, and check the NVIDIA driver and the log.`
       } else {
         modelError = memoryHint() || `llama-server did not become ready. Ensure ${AGENT.model?.file || 'chat model'} is in resources/models and check the llama log.`
       }

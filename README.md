@@ -1,9 +1,10 @@
 # Aristo — offline document QA
 
 A fully offline desktop app (Electron + Next.js) that answers questions about
-your local documents, in your language (Hebrew-first). It runs **`qwen3.8-27b`**
-(chat) and **`bge-m3`** (embeddings) locally through a **bundled, private
-`llama.cpp` (`llama-server`)** — no internet, no cloud, no telemetry.
+your local documents, in your language (Hebrew-first). It runs **`qwen4-35b-a3b`**
+(chat, through the bundled `qwen4-lite` engine) and **`bge-m3`** (embeddings, through a
+**bundled, private `llama.cpp`**) locally — no internet, no cloud, no telemetry.
+`qwen3.8-27b` and `gemma-4-e4b` can be selected in the app when their files are installed.
 
 ## How it works
 
@@ -13,9 +14,9 @@ your local documents, in your language (Hebrew-first). It runs **`qwen3.8-27b`**
   grep: matches return their whole table/paragraph with a heading breadcrumb,
   ranked by BM25 on wide searches), and `read_text_file` — iterating up to 8
   steps until it can give a grounded answer with a file citation.
-- **Single chat model (`qwen3.8-27b`)**: served as a local GGUF file via the
-  bundled `llama-server` on port `11435` with OpenAI-compatible tool calling
-  (`--jinja`), Flash Attention (`-fa on`), and KV-cache quantization.
+- **Chat model**: one model at a time on port `11435`, with OpenAI-compatible tool
+  calling. `qwen4-35b-a3b` runs on `engines/qwen4-lite` (bundled Python + `q4gpu.dll`);
+  GGUF models (`qwen3.8-27b`, `gemma-4-e4b`) run on the bundled `llama-server`.
 - **Semantic supplement (`bge-m3`)**: a dedicated local `llama-server --embedding`
   instance on port `11436` indexes the corpus so searches also surface passages
   that match by *meaning* — e.g. a question wording in Hebrew finding a value
@@ -30,7 +31,8 @@ your local documents, in your language (Hebrew-first). It runs **`qwen3.8-27b`**
 | Path | What |
 |---|---|
 | `main.js`, `preload.js` | Electron shell; spawns the bundled `llama-server` instances on private ports |
-| `api/llama-launcher.js` | Shared launcher for the chat (`qwen3.8-27b`) and embedding (`bge-m3`) `llama-server` processes |
+| `api/llama-launcher.js` | Shared launcher for the chat server (`qwen4-lite` or `llama-server`) and the `bge-m3` embedding server |
+| `api/model-catalog.js` | Finds the models in `resources/models`, joins split files and checks their SHA-256 |
 | `api/chat.js` | The API server (port 3001): agent loop, tools, embeddings, prompt override, speed check |
 | `app/`, `components/` | Next.js UI (chat, documents panel, settings, learning window, logs) |
 | `packages/aristo-agent/` | **The agent package** — model id/GGUF filename, prompts, tools, runtime + recovery policy |
@@ -102,35 +104,19 @@ Edit **the agent package** (`packages/aristo-agent/package.json` +
 
 ## Releasing (checklist)
 
-The app and the GGUF models ship as **separate assets in one GitHub release**:
-the installer bundles Electron + `llama.cpp` (`llama-server.exe` + CUDA DLLs)
-with no weights; the two GGUF zips (`qwen3.8-27b` + `bge-m3`) are separate
-downloads. Details: [RELEASE-ASSETS.md](RELEASE-ASSETS.md).
+Details: [RELEASE-ASSETS.md](RELEASE-ASSETS.md).
 
-### 1. Build the model assets
-
-- [ ] `python3 scripts/package-model-assets.py`
-      → `dist/Aristo-model-qwen3.8-27b.zip[.partNN]` + `.sha256` and
-      `dist/Aristo-model-core-embeddings.zip` + `.sha256`.
-
-### 2. Build the installer (on Windows)
-
-- [ ] `git pull`
-- [ ] `powershell -File scripts\build-windows-on-windows.ps1 -SkipModels`
-      → `dist\Aristo-Setup-<ver>.exe` (with bundled `llama-server.exe` + CUDA 12.4 DLLs).
-
-### 3. Publish
-
-- [ ] Create the GitHub release; upload the installer **and** every
-      `Aristo-model-*` file (parts + `.sha256` sidecars).
-- [ ] Paste the operator instructions from [RELEASE-ASSETS.md](RELEASE-ASSETS.md)
-      into the release notes.
+- [ ] Raise `version` in `package.json` and merge to `main` with green tests.
+- [ ] Push the tag `v<version>`. The workflow builds and publishes the installer.
+- [ ] Run the `Installer smoke test` workflow on the new tag.
+- [ ] Pass the manual test in [WINDOWS-VALIDATION.md](WINDOWS-VALIDATION.md) on a machine with a graphics card.
+- [ ] Deliver the installer, its `.sha256`, the model packages and `README-ALL-MODELS.txt`.
 
 ## Troubleshooting
 
-- **App starts but shows a warm-up failure**: ensure `qwen3.8-27b-Q4_K_M.gguf`
-  (or another `qwen3.8*.gguf`) is in `resources/models` and check the `Llama Server`
-  tab in the Logs panel.
+- **App starts but shows a model error**: check that the model's `batch_NN` folders are in
+  `resources/models/<model>`, that the NVIDIA driver is 551.78 or newer, and the
+  `Llama Server` tab in the Logs panel.
 - **Semantic search unavailable**: ensure `bge-m3-Q8_0.gguf` is in
   `resources/models`, then click build in the Documents panel.
 - **Ports in use** (`3000`/`3001`/`11435`/`11436`): kill leftover processes.
