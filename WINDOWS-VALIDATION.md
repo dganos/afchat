@@ -1,28 +1,34 @@
-# Aristo — Windows bundle validation
+# Aristo — Windows validation on a clean machine
 
-**Goal:** prove the self-contained production **bundle** runs on a clean Windows box
-with **nothing else installed** — no Node.js, no npm, no separately-installed `llama.cpp`.
-Production deploys this exact bundle, so the validation must mirror that: extract/install
-and run, nothing more.
+**Goal:** prove that the exact installer file you deliver runs on a clean, offline Windows
+machine with an NVIDIA card. Nothing else is installed there: no Python, no CUDA toolkit,
+no Visual C++ runtime, no Node.js.
 
-## What the bundle is
-Built by `scripts/build-windows-on-windows.ps1`:
-- **`Aristo-Setup-<ver>.exe`** (or **`Aristo-Windows-app.zip`** with `-Portable`) — the packaged app:
-  Electron, the API server, and the **bundled `llama.cpp` runtime** (`resources/llama/llama-server.exe` + CUDA/CPU DLLs).
-- **GGUF model archive(s)** — `resources/models/` containing `qwen3.8-27b-Q4_K_M.gguf` and `bge-m3-Q8_0.gguf`.
+## What is checked automatically
 
-## Sanity check before launching
-- `<install>\resources\llama\llama-server.exe` exists alongside its `*.dll` files.
-- `<install>\resources\models\` contains the `qwen3.8` `.gguf` file and the `bge-m3` `.gguf` file.
+| Check | Where |
+|---|---|
+| App logic, model discovery, SHA-256 assembly, crash reporting | `Tests` workflow, `node --test api/*.test.js` |
+| Model placement by the installer script (PowerShell 5.1 and 7) | `Tests` workflow, `scripts/restore-halbana.test.ps1` |
+| Published installer: install, load `q4gpu.dll`, answer with `gemma-4-e4b` on the CPU | `Installer smoke test` workflow |
 
-## What "seamless" looks like (verify each)
-- The window opens; on startup it shows a loader (**"טוען את המודל…"** with `qwen3.8-27b`)
-  with the input disabled while the bundled `llama-server` loads the model, then enables input.
-- Upload or place documents in `resources\documents\`, build the semantic index from
-  **מסמכים** (Documents), and ask a question → the agent calls `list_directory` / `search_content` /
-  `read_text_file` and streams a grounded answer.
-- While generating, a live timer ticks; when the answer arrives the elapsed time stays
-  **pinned above the answer bubble**.
-- Ask a second question → it's fast (the model and system prompt prefix stay cached in `llama-server`).
-- The in-app logs panel shows **`Llama Server`** and **`Backend API`** logs (e.g.
-  `warmed up model qwen3.8-27b`).
+The cloud machine has no graphics card, so `qwen4-35b-a3b` needs the manual test below.
+
+## Manual test with a graphics card (before each delivery)
+
+**Machine:** Windows 10/11 or Server 2022, NVIDIA 24 GB card, driver 551.78 or newer,
+130 GB free on `C:`. Take it off the network after the files are copied.
+
+| # | Do | Pass when |
+|---|---|---|
+| 1 | `Get-FileHash Aristo-Setup-<ver>.exe` | Equal to the `.sha256` file |
+| 2 | Put the installer and the `models` folder on a USB drive, run the installer from there | Install ends with no error message; the files on the USB drive are still there |
+| 3 | Look in `%LOCALAPPDATA%\Programs\Aristo\resources\models` | `qwen4`, `qwen3.8`, `gemma4`, with all `batch_NN` folders |
+| 4 | Start Aristo | Assembly progress, then `qwen4-35b-a3b` is ready; no DLL error in the log |
+| 5 | Add a Hebrew document, build the index | Index status is up to date |
+| 6 | Ask a Hebrew question about the document | Correct answer with the file name; at least 20 tokens per second in the speed check |
+| 7 | Switch to `qwen3.8-27b`, then `gemma-4-e4b`, then back | Each one becomes ready and answers |
+| 8 | Close and open Aristo | Ready with no second assembly |
+
+Write down the installer SHA-256, card, driver version, and the time to ready.
+To create a cloud machine: [docs/cloud-a5000-test-env.md](docs/cloud-a5000-test-env.md).
