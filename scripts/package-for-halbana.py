@@ -236,7 +236,7 @@ Write-Host ""
 Write-Host "All artifacts assembled & verified in: $TargetDir" -ForegroundColor Green
 Write-Host "Place model files into <Aristo install dir>\resources\models (keeping qwen4\ subfolder if present)." -ForegroundColor Cyan
 if ($hasDll) {
-  Write-Host "Place dll\q4gpu.dll into <Aristo install dir>\engines\qwen4-lite\board\build-win\q4gpu.dll." -ForegroundColor Cyan
+  Write-Host "Keep the dll\ subfolder too: Aristo finds dll\q4gpu.dll by itself." -ForegroundColor Cyan
 }
 Write-Host "Then start Aristo." -ForegroundColor Cyan
 '''
@@ -247,7 +247,7 @@ Write-Host "Then start Aristo." -ForegroundColor Cyan
         "@echo off\r\n"
         "setlocal\r\n"
         "echo Reassembling Aristo models and verifying SHA-256...\r\n"
-        "powershell -NoProfile -ExecutionPolicy Bypass -File \"%~dp0reassemble.ps1\" -SourceDir \"%~dp0\"\r\n"
+        "powershell -NoProfile -ExecutionPolicy Bypass -File \"%~dp0reassemble.ps1\"\r\n"
         "pause\r\n"
     )
     (target_dir / "reassemble.bat").write_text(bat, encoding="ascii")
@@ -265,6 +265,7 @@ Write-Host "Then start Aristo." -ForegroundColor Cyan
         "- כל קובץ בודד קטן מ-2 GB.\r\n\r\n"
         "הוראות לאחר ההלבנה (במחשב ה-Windows המנותק):\r\n"
         "אפשרות א (מומלץ — אוטומטי לגמרי):\r\n"
+        "  <Aristo> היא תיקיית ההתקנה. ברירת המחדל: %LOCALAPPDATA%\\Programs\\Aristo\r\n"
         "  העתיקו את כל תיקיות batch_01, batch_02, ... ישירות לתוך:\r\n"
         "    <Aristo>\\resources\\models\\<שם-תיקייה>\\ (למשל resources\\models\\qwen4\\)\r\n"
         "  והפעילו את Aristo! האפליקציה מזהה את כל המודלים המפורקים אוטומטית,\r\n"
@@ -275,9 +276,9 @@ Write-Host "Then start Aristo." -ForegroundColor Cyan
         "2. הריצו מתוך התיקייה שבה נמצא reassemble.bat:\r\n"
         "     powershell -ExecutionPolicy Bypass -File reassemble.ps1 -SourceDir C:\\AristoModels -TargetDir \"<Aristo>\\resources\\models\"\r\n"
         "   או לחצו פעמיים על reassemble.bat (מאחד לתוך assembled_models ומוודא SHA-256).\r\n"
-        "3. אם קיים קובץ dll\\q4gpu.dll, העתיקו אותו ל-<Aristo>\\engines\\qwen4-lite\\board\\build-win\\q4gpu.dll.\r\n"
-        "4. במצב qwen4-lite ודאו שהחבילות fastapi, uvicorn, tiktoken, numpy מותקנות ב-Python.\r\n"
-        "5. הפעילו את Aristo.\r\n"
+        "3. השאירו את התיקיות qwen4 ו-dll כמו שהן תחת resources\\models. Aristo מוצא את q4gpu.dll לבד.\r\n"
+        "4. הפעילו את Aristo.\r\n\r\n"
+        "אין צורך להתקין Python או חבילות Python: הכול כלול במתקין של Aristo.\r\n"
     )
     (target_dir / "README-HALBANA.txt").write_text(readme, encoding="utf-8")
 

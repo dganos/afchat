@@ -333,6 +333,10 @@ test('createModelManager + api/chat.js support GET /models, /ready progress, and
     assert.strictEqual(readyRes.json.model, 'qwen4-35b-a3b')
     assert.strictEqual(readyRes.json.phase, 'ready')
 
+    // qwen4-lite weights live in GPU memory, so the RAM meter must not count them
+    const memRes = await httpReq(apiPort, 'GET', '/memory')
+    assert.strictEqual(memRes.json.loaded, 0)
+
     const modelsRes = await httpReq(apiPort, 'GET', '/models')
     assert.strictEqual(modelsRes.status, 200)
     assert.strictEqual(modelsRes.json.activeModelId, 'qwen4-35b-a3b')
@@ -368,6 +372,64 @@ test('createModelManager + api/chat.js support GET /models, /ready progress, and
       await new Promise((r) => { child.once('exit', r); setTimeout(r, 1500) })
     }
     chatBackend.close()
+    fs.rmSync(tmp, { recursive: true, force: true })
+  }
+})
+
+test('a chat server that dies on start is reported at once', async () => {
+  const tmp = makeTmpDir()
+  const [apiPort, llamaPort] = [await freePort(), await freePort()]
+  const modelsDir = path.join(tmp, 'models')
+  const q4Dir = path.join(modelsDir, 'qwen4')
+  fs.mkdirSync(q4Dir, { recursive: true })
+  fs.mkdirSync(path.join(tmp, 'docs'))
+  for (const f of ['tiles-v1-lite-20g.q4w', 'tiles-v1.q4t']) fs.writeFileSync(path.join(q4Dir, f), 'x')
+  // Where reassemble.ps1 puts the library: models/dll, no copying into the engine folder needed.
+  fs.mkdirSync(path.join(modelsDir, 'dll'))
+  fs.writeFileSync(path.join(modelsDir, 'dll', process.platform === 'win32' ? 'q4gpu.dll' : 'libq4gpu.so'), 'LIB')
+  const fakePy = path.join(tmp, 'fake-py.sh')
+  fs.writeFileSync(fakePy, '#!/bin/sh\nsleep 0.3\nexit 3\n', { mode: 0o755 })
+
+  const bootstrap = path.join(tmp, 'boot.js')
+  fs.writeFileSync(bootstrap, `
+    const { createModelManager } = require(${JSON.stringify(path.join(__dirname, 'llama-launcher.js'))})
+    global.__aristoModelManager = createModelManager({
+      llamaDir: ${JSON.stringify(tmp)},
+      modelsDir: ${JSON.stringify(modelsDir)},
+      agentPackagePath: ${JSON.stringify(path.join(__dirname, '../packages/aristo-agent'))},
+      engineDir: ${JSON.stringify(tmp)},
+      dataDir: ${JSON.stringify(path.join(tmp, 'data'))},
+      chatPort: ${JSON.stringify(String(llamaPort))},
+    })
+    global.__aristoModelManager.startInitial()
+    require(${JSON.stringify(path.join(__dirname, 'chat.js'))})
+  `)
+  const child = require('child_process').spawn(process.execPath, [bootstrap], {
+    env: {
+      ...process.env,
+      ARISTO_API_PORT: String(apiPort),
+      ARISTO_LLAMA_PORT: String(llamaPort),
+      ARISTO_MODELS_DIR: modelsDir,
+      ARISTO_DATA_DIR: path.join(tmp, 'data'),
+      DOCS_PATH: path.join(tmp, 'docs'),
+      ARISTO_DISABLE_EMBEDDINGS: '1',
+      ARISTO_QWEN4_PYTHON: fakePy,
+    },
+    stdio: 'ignore',
+  })
+  try {
+    let ready = null
+    for (let i = 0; i < 80; i++) {
+      try { ready = (await httpReq(apiPort, 'GET', '/ready')).json } catch {}
+      if (ready?.phase === 'error') break
+      await new Promise((r) => setTimeout(r, 100))
+    }
+    assert.strictEqual(ready?.phase, 'error', `expected an error within 8s, got ${JSON.stringify(ready)}`)
+    assert.strictEqual(ready.ready, false)
+    assert.match(ready.error, /code 3/)
+  } finally {
+    child.kill('SIGKILL')
+    await new Promise((r) => { child.once('exit', r); setTimeout(r, 1500) })
     fs.rmSync(tmp, { recursive: true, force: true })
   }
 })

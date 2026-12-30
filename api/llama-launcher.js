@@ -535,6 +535,21 @@ function createModelManager({
     return state.catalog
   }
 
+  // Report a chat server that dies on its own (old driver, not enough VRAM, missing DLL)
+  // right away. stopChat()/stop() clear state.chatProc first, so planned exits are ignored.
+  const watchChatExit = (proc, label) => {
+    const onGone = (why) => {
+      if (state.stopped || state.chatProc !== proc) return
+      state.chatProc = null
+      state.phase = 'error'
+      state.error = `שרת המודל ${label} נסגר באופן לא צפוי (${why}). בדוק את דרייבר NVIDIA ואת הזיכרון הפנוי בכרטיס המסך; הפרטים בלוג.`
+      state.detail = state.error
+      console.error(`[models] ${label} server exited unexpectedly (${why})`)
+    }
+    proc.once('exit', (code, signal) => onGone(signal ? `signal ${signal}` : `code ${code}`))
+    proc.once('error', (err) => onGone(err.code || err.message))
+  }
+
   const stopChat = async () => {
     if (!state.chatProc) return
     const p = state.chatProc
@@ -666,6 +681,7 @@ function createModelManager({
         console.log(`[llama-chat] starting ${bin} with model ${resolved.ggufPath} on 127.0.0.1:${chatPort}`)
         state.chatProc = spawnServer(bin, chatArgs, 'llama-chat', onLog)
       }
+      watchChatExit(state.chatProc, target.label)
 
       if (persist) saveModelId(target.id)
       state.switching = false

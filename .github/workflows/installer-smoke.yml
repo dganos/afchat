@@ -1,0 +1,100 @@
+# Installs a published Aristo installer on a fresh Windows machine, next to a small model
+# package, and checks the installed app end to end on the CPU. It does not cover a graphics card.
+name: Installer smoke test
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag to test'
+        default: 'v1.2.1'
+  push:
+    paths: ['.github/workflows/installer-smoke.yml']
+
+permissions:
+  contents: read
+
+jobs:
+  smoke:
+    runs-on: windows-latest
+    timeout-minutes: 50
+    env:
+      TAG: ${{ inputs.tag || 'v1.2.1' }}
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download the installer and the gemma4 package
+        shell: pwsh
+        run: |
+          Get-PSDrive -PSProvider FileSystem | Format-Table Name, @{n='FreeGB';e={[math]::Round($_.Free/1e9,1)}}
+          New-Item -ItemType Directory -Force C:\pkg | Out-Null
+          gh release download $env:TAG -D C:\pkg -p 'Aristo-Setup-*.exe' -p 'Aristo-Setup-*.sha256'
+          gh release download v1.2.1 -D C:\pkg -p 'gemma4__*' -p 'qwen4__batch_05__q4gpu.dll'
+          $exe = Get-Item C:\pkg\Aristo-Setup-*.exe
+          $want = ((Get-Content "$($exe.FullName).sha256") -split '\s+')[0]
+          $got = (Get-FileHash $exe.FullName -Algorithm SHA256).Hash.ToLower()
+          "installer $($exe.Name) sha256 $got"
+          if ($got -ne $want) { throw "checksum mismatch: expected $want" }
+
+      - name: Install from the root of a drive
+        shell: pwsh
+        run: |
+          subst X: C:\pkg
+          $before = @(Get-ChildItem X:\ -Filter '*__batch_*').Count
+          $sw = [Diagnostics.Stopwatch]::StartNew()
+          $p = Start-Process (Get-Item X:\Aristo-Setup-*.exe).FullName -ArgumentList '/S' -Wait -PassThru
+          "installer exit $($p.ExitCode) after $([int]$sw.Elapsed.TotalSeconds)s"
+          $app = Join-Path $env:LOCALAPPDATA 'Programs\Aristo'
+          if (-not (Test-Path "$app\Aristo.exe")) { throw "not installed in $app" }
+          "installed size: $([math]::Round((Get-ChildItem $app -Recurse -File | Where-Object FullName -notlike '*\resources\models\*' | Measure-Object Length -Sum).Sum / 1e9, 2)) GB without models"
+          $placed = @(Get-ChildItem "$app\resources\models" -Recurse -File -ErrorAction SilentlyContinue)
+          $after = @(Get-ChildItem X:\ -Filter '*__batch_*').Count
+          "model files placed by the installer: $($placed.Count); package files before $before, after $after"
+          "APP=$app" >> $env:GITHUB_ENV
+          if ($placed.Count -eq 0) {
+            '::warning::The installer placed no model files when started from a drive root.'
+            & "$app\resources\restore-halbana.ps1" -SourceDir C:\pkg
+            "after a manual restore: $(@(Get-ChildItem C:\pkg -Filter '*__batch_*').Count) package files left"
+          }
+          if ($after -lt $before) { '::warning::The installer removed model files from the package folder.' }
+
+      - name: Load q4gpu.dll with only the bundled runtime
+        shell: pwsh
+        run: |
+          $env:PATH = "$env:APP\resources\python;$env:SystemRoot\System32;$env:SystemRoot"
+          $env:CUDA_PATH = ''
+          $env:PYTHONPATH = "$env:APP\resources\qwen4-lite"
+          $dll = (Get-ChildItem "$env:APP\resources\models\qwen4" -Recurse -Filter q4gpu.dll | Select-Object -First 1).FullName
+          & "$env:APP\resources\python\python.exe" -c "import sys, fastapi, uvicorn, tiktoken, numpy; from server.q4_engine import load_library; load_library(sys.argv[1]); print('q4gpu.dll loaded, python', sys.version.split()[0])" $dll
+          if ($LASTEXITCODE -ne 0) { throw 'q4gpu.dll did not load' }
+
+      - name: Start Aristo and ask a question
+        shell: pwsh
+        env:
+          ARISTO_READY_TIMEOUT_S: '1200'
+          PYTHONUTF8: '1'
+        run: |
+          New-Item -ItemType Directory -Force "$env:APP\resources\documents" | Out-Null
+          [IO.File]::WriteAllText("$env:APP\resources\documents\test.md", "# נתוני מסוק לדוגמה`n`nאורך המסוק מאף עד קצה זנב: 12.34 מטר.`n")
+          Start-Process "$env:APP\Aristo.exe" -RedirectStandardOutput C:\aristo.log -RedirectStandardError C:\aristo.err
+          node scripts/verify-a5000-e2e.mjs --attach --skip-speedtest
+          $rc = $LASTEXITCODE
+          try { (Invoke-RestMethod http://127.0.0.1:3001/models).models | Format-Table id, available, assembled, totalBytes } catch { "$_" }
+          Get-ChildItem $env:APPDATA -Recurse -Depth 3 -Filter assembled-models -Directory -ErrorAction SilentlyContinue | ForEach-Object FullName
+          Get-Content C:\aristo.log -Tail 40 -ErrorAction SilentlyContinue
+          exit $rc
+
+      - name: Install again over the existing copy
+        if: always() && env.APP != ''
+        shell: pwsh
+        run: |
+          Get-Process Aristo, llama-server -ErrorAction SilentlyContinue | Stop-Process -Force
+          Start-Sleep 5
+          $models = @(Get-ChildItem "$env:APP\resources\models" -Recurse -File).Count
+          New-Item -ItemType Directory -Force C:\exe | Out-Null
+          Copy-Item C:\pkg\Aristo-Setup-*.exe C:\exe
+          $p = Start-Process (Get-Item C:\exe\Aristo-Setup-*.exe).FullName -ArgumentList '/S' -Wait -PassThru
+          "installer exit $($p.ExitCode)"
+          "models: $models files before, $(@(Get-ChildItem "$env:APP\resources\models" -Recurse -File -ErrorAction SilentlyContinue).Count) after"
+          "user document kept: $(Test-Path "$env:APP\resources\documents\test.md")"
