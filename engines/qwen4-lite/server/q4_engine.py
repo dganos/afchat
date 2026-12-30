@@ -174,13 +174,32 @@ def _register_win_dll_dirs(lib_path: str) -> None:
     lib_dir = os.path.dirname(os.path.abspath(lib_path))
     if os.path.isdir(lib_dir):
         dirs.append(lib_dir)
+    # Bundled CUDA runtime DLLs (cudart64_12.dll, cublas64_12.dll, etc.) passed by launcher
+    extra_dirs = os.environ.get("ARISTO_DLL_DIRS", "")
+    if extra_dirs:
+        for d in extra_dirs.split(os.pathsep):
+            d = d.strip()
+            if d and os.path.isdir(d):
+                dirs.append(d)
+    # Packaged Electron layout: <resources>/qwen4-lite/server/q4_engine.py -> <resources>/llama
+    sibling_llama = os.path.join(
+        os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))),
+        "llama",
+    )
+    if os.path.isdir(sibling_llama):
+        dirs.append(sibling_llama)
     cuda_path = os.environ.get("CUDA_PATH")
     if cuda_path:
         for sub in ("bin", os.path.join("bin", "x64")):
             d = os.path.join(cuda_path, sub)
             if os.path.isdir(d):
                 dirs.append(d)
+    seen: set[str] = set()
     for d in dirs:
+        norm = os.path.normcase(os.path.abspath(d))
+        if norm in seen:
+            continue
+        seen.add(norm)
         try:
             _DLL_DIR_HANDLES.append(os.add_dll_directory(d))
         except OSError:
@@ -221,7 +240,9 @@ def is_gpu_library(path: str) -> bool:
     """True when the library at `path` is the GPU engine (`libq4gpu.so` / `q4gpu.dll`); False otherwise."""
     try:
         return hasattr(_load_cdll(path), "q4gpu_model_load")
-    except OSError:
+    except OSError as exc:
+        import logging
+        logging.getLogger(__name__).warning("failed to load %s: %s", path, exc)
         return False
 
 

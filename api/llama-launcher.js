@@ -36,6 +36,7 @@ function buildRuntimeEnv(binDir) {
 function buildQwen4Env(engineDir, {
   pythonBin = null,
   isBundled = false,
+  llamaDir = null,
   env: baseEnv = process.env,
   platform = process.platform,
 } = {}) {
@@ -53,6 +54,10 @@ function buildQwen4Env(engineDir, {
     }
   } else {
     env.PYTHONPATH = env.PYTHONPATH ? `${engineDir}${sep}${env.PYTHONPATH}` : engineDir
+  }
+  if (platform === 'win32' && llamaDir) {
+    env.ARISTO_DLL_DIRS = env.ARISTO_DLL_DIRS ? `${llamaDir};${env.ARISTO_DLL_DIRS}` : llamaDir
+    env.PATH = env.PATH ? `${llamaDir};${env.PATH}` : llamaDir
   }
   // Safe defaults for 32 GB RAM hosts (e.g. HP Z4 G4 Windows): stream 4 KB rows on demand (~0 Host RAM).
   if (env.Q4_MMAP_TABLES === undefined) env.Q4_MMAP_TABLES = '0'
@@ -334,6 +339,7 @@ function startLlamaServers({
         env: buildQwen4Env(art.engineDir, {
           pythonBin: art.pythonBin,
           isBundled: art.pythonIsBundled,
+          llamaDir,
         }),
       })
     }
@@ -642,6 +648,7 @@ function createModelManager({
           env: buildQwen4Env(target.engineDir, {
             pythonBin: target.pythonBin,
             isBundled: target.pythonIsBundled,
+            llamaDir,
           }),
         })
       } else {

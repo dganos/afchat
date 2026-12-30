@@ -130,11 +130,13 @@ test('resolvePythonRuntime falls back to engine .venv then system python/python3
   }
 })
 
-test('buildQwen4Env isolates bundled Python (PYTHONNOUSERSITE, PYTHONUTF8, clears PYTHONHOME, discards host PYTHONPATH, prepends PATH)', () => {
+test('buildQwen4Env isolates bundled Python (PYTHONNOUSERSITE, PYTHONUTF8, clears PYTHONHOME, discards host PYTHONPATH, prepends PATH and ARISTO_DLL_DIRS)', () => {
   const pyBin = path.join('/fake/resources/python', 'python.exe')
+  const llamaDir = 'C:\\Aristo\\resources\\llama'
   const env = buildQwen4Env('/fake/qwen4-lite', {
     pythonBin: pyBin,
     isBundled: true,
+    llamaDir,
     platform: 'win32',
     env: {
       PATH: 'C:\\Windows\\System32',
@@ -149,7 +151,8 @@ test('buildQwen4Env isolates bundled Python (PYTHONNOUSERSITE, PYTHONUTF8, clear
   assert.strictEqual(env.Q4_MMAP_TABLES, '0')
   assert.strictEqual(env.Q4_POPULATE_TABLES, '0')
   assert.strictEqual(env.PYTHONPATH, '/fake/qwen4-lite')
-  assert.ok(env.PATH.startsWith(`${path.dirname(pyBin)};`))
+  assert.strictEqual(env.ARISTO_DLL_DIRS, llamaDir)
+  assert.ok(env.PATH.startsWith(`${llamaDir};${path.dirname(pyBin)};`))
 })
 
 test('buildQwen4Env preserves host Python env and appends host PYTHONPATH when isBundled is false', () => {
