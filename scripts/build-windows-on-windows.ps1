@@ -450,6 +450,52 @@ if (-not $RefreshPython -and (Test-BundledPython -PythonExe $pyExe -EngineDir $q
 $pySizeMB = [math]::Round(((Get-ChildItem -Path $PythonDir -Recurse -File | Measure-Object -Property Length -Sum).Sum / 1MB), 1)
 Ok ("bundled Python runtime ready: {0} MB total" -f $pySizeMB)
 
+# -- 2b. Bundle VC++ 14.40+ CRT DLLs (msvcp140.dll etc.) ----------------------
+# VS 2022 17.10+ (14.40+) changed std::mutex to constexpr zero-init, which crashes
+# with a NULL dereference on older Windows System32 msvcp140.dll (e.g. 14.22 on
+# clean Windows Server 2022). Bundling the 14.40+ CRT DLLs next to both
+# python.exe (which loads q4gpu.dll) and llama-server.exe makes the app 100%
+# self-contained without requiring a VC++ Redistributable install on the client.
+Info 'Bundling VC++ 14.40+ CRT DLLs (msvcp140.dll, vcruntime140.dll, ...)'
+$crtDlls = @('msvcp140.dll', 'msvcp140_1.dll', 'msvcp140_2.dll', 'vcruntime140.dll', 'vcruntime140_1.dll', 'concrt140.dll')
+$crtSrcDir = $null
+$crtSearchDirs = @()
+$vsRoots = @(
+  'C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Redist\MSVC',
+  'C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Redist\MSVC',
+  'C:\Program Files\Microsoft Visual Studio\2022\BuildTools\VC\Redist\MSVC'
+)
+foreach ($vr in $vsRoots) {
+  if (Test-Path $vr) {
+    $found = Get-ChildItem -Path $vr -Directory -ErrorAction SilentlyContinue |
+      Sort-Object Name -Descending |
+      ForEach-Object { Join-Path $_.FullName 'x64\Microsoft.VC143.CRT' } |
+      Where-Object { Test-Path (Join-Path $_ 'msvcp140.dll') }
+    $crtSearchDirs += $found
+  }
+}
+$crtSearchDirs += 'C:\Windows\System32'
+foreach ($d in $crtSearchDirs) {
+  $cand = Join-Path $d 'msvcp140.dll'
+  if (-not (Test-Path $cand)) { continue }
+  $ver = (Get-Item $cand).VersionInfo.FileVersionRaw
+  if ($ver -ge [version]'14.40.0.0') {
+    $crtSrcDir = $d
+    Ok "using VC++ CRT $ver from $d"
+    break
+  }
+}
+if (-not $crtSrcDir) {
+  Die 'Could not find VC++ CRT msvcp140.dll >= 14.40 on build host (needed for MSVC 17.10+ std::mutex ABI).'
+}
+foreach ($dll in $crtDlls) {
+  $src = Join-Path $crtSrcDir $dll
+  if (Test-Path $src) {
+    Copy-Item -LiteralPath $src -Destination (Join-Path $PythonDir $dll) -Force
+    Copy-Item -LiteralPath $src -Destination (Join-Path $LlamaDir $dll) -Force
+  }
+}
+
 # -- 3. Install dependencies (pulls the Windows canvas binary) ------------------
 Info '[3/6] npm install (fetches @napi-rs/canvas-win32-x64-msvc)'
 Push-Location $Root
@@ -498,6 +544,15 @@ if (-not (Test-BundledPython -PythonExe $bundledPython -EngineDir $bundledQ4Engi
   Die 'Packaged resources\python\python.exe failed qwen4-lite import smoke test.'
 }
 Ok ("bundled python.exe present & verified: {0}" -f (Get-SizeStr $bundledPython))
+foreach ($crtCheck in @(
+  (Join-Path $Unpacked 'resources\python\msvcp140.dll'),
+  (Join-Path $Unpacked 'resources\llama\msvcp140.dll')
+)) {
+  if (-not (Test-Path $crtCheck)) { Die "$crtCheck missing from the bundle." }
+  $cv = (Get-Item $crtCheck).VersionInfo.FileVersionRaw
+  if ($cv -lt [version]'14.40.0.0') { Die "$crtCheck version $cv < 14.40 (incompatible with MSVC 17.10+ std::mutex ABI)." }
+  Ok ("bundled CRT verified: {0} ({1})" -f $crtCheck.Substring($Unpacked.Length+1), $cv)
+}
 
 # -- 6. Zip: app + GGUF models, split for GitHub's 2 GB/file limit ------------
 if ($Portable) {
