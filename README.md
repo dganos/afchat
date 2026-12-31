@@ -81,7 +81,7 @@ input until ready) → window.
 
 | Variable | Default | Description |
 |---|---|---|
-| `DOCS_PATH` | `./resources/documents` | Documents folder |
+| `DOCS_PATH` | `./resources/documents`; installed app: `%APPDATA%\aristo\documents` | Documents folder. The installed app sets it itself, outside the install folder, so an update keeps the documents |
 | `ARISTO_MODELS_DIR` | `./resources/models` | Directory containing GGUF model files |
 | `ARISTO_MODEL_PATH` | auto-resolved `qwen3.8*.gguf` | Explicit path to the `qwen3.8` chat GGUF file |
 | `ARISTO_EMBED_MODEL_PATH` | auto-resolved `bge-m3*.gguf` | Explicit path to the `bge-m3` embedding GGUF file |

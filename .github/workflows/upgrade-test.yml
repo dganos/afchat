@@ -1,0 +1,76 @@
+# Builds the installer from this branch and checks on a fresh Windows machine that updating
+# from the published versions keeps the user's documents. It publishes nothing.
+name: Update test
+
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - 'build/**'
+      - 'main.js'
+      - 'package.json'
+      - 'api/user-documents.js'
+      - 'scripts/restore-halbana.ps1'
+      - 'scripts/upgrade.test.ps1'
+      - '.github/workflows/upgrade-test.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: upgrade-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+      - name: Build the installer
+        shell: pwsh
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+        run: ./scripts/build-windows-on-windows.ps1 -SkipModels
+      - uses: actions/upload-artifact@v4
+        with:
+          name: installer-under-test
+          path: dist/Aristo-Setup-*.exe
+          retention-days: 1
+          compression-level: 0
+          if-no-files-found: error
+
+  update:
+    needs: build
+    runs-on: windows-latest
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        from: ['v1.2.1', 'v1.2.2']
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      ARISTO_READY_TIMEOUT_S: '1200'
+      PYTHONUTF8: '1'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: installer-under-test
+          path: C:\new
+      - name: Download ${{ matrix.from }} and the small model
+        shell: pwsh
+        run: |
+          gh release download ${{ matrix.from }} -D C:\old -p 'Aristo-Setup-*.exe'
+          gh release download v1.2.1 -D C:\pkg -p 'gemma4__*'
+          Get-PSDrive -PSProvider FileSystem | Format-Table Name, @{n='FreeGB';e={[math]::Round($_.Free/1e9,1)}}
+      - name: Update from ${{ matrix.from }}
+        shell: pwsh
+        run: |
+          ./scripts/upgrade.test.ps1 -PackageDir C:\pkg `
+            -OldInstaller (Get-Item C:\old\Aristo-Setup-*.exe).FullName `
+            -NewInstaller (Get-Item C:\new\Aristo-Setup-*.exe).FullName

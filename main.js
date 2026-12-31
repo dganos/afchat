@@ -2,6 +2,7 @@ const { app, BrowserWindow } = require('electron')
 const path = require('path')
 const fs = require('fs')
 const { createModelManager } = require('./api/llama-launcher')
+const { importUserDocuments } = require('./api/user-documents')
 
 let llamaServers = null
 let mainWindow = null
@@ -53,10 +54,22 @@ app.whenReady().then(async () => {
   process.env.ARISTO_DATA_DIR = dataDir
 
   // Pass paths + private server ports to the API server via env.
-  process.env.DOCS_PATH = getResourcePath('documents')
-  // The installer ships NO documents (the user adds their own), so create the
-  // folder on first launch — uploads and the folder tools need it to exist.
+  // The user's documents live in the data folder: an update deletes the install folder.
+  // The installer ships NO documents, so create the folder on first launch.
+  process.env.DOCS_PATH = app.isPackaged ? path.join(dataDir, 'documents') : getResourcePath('documents')
   try { fs.mkdirSync(process.env.DOCS_PATH, { recursive: true }) } catch {}
+  if (app.isPackaged) {
+    try {
+      importUserDocuments({
+        docsDir: process.env.DOCS_PATH,
+        installDir: path.dirname(process.execPath),
+        resourcesDir: process.resourcesPath,
+        log: (msg) => sendLog('api', `[documents] ${msg}\n`),
+      })
+    } catch (err) {
+      sendLog('api', `[documents] import failed: ${err.message}\n`)
+    }
+  }
   process.env.ARISTO_MODELS_DIR = modelsDir
   process.env.ARISTO_LLAMA_PORT = LLAMA_PORT
   process.env.ARISTO_LLAMA_EMBED_PORT = LLAMA_EMBED_PORT
