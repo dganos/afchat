@@ -57,6 +57,9 @@ function Get-Tree([string]$Dir) {
   }
   $t | ConvertTo-Json -Compress
 }
+function Get-Index([string]$Dir) {
+  (Get-ChildItem $Dir -Force -File -Filter '.embed_cache_*.bin' | ForEach-Object { "$($_.Name) $((Get-FileHash $_.FullName).Hash) $($_.LastWriteTimeUtc.Ticks)" }) -join ';'
+}
 function Get-Version { (Get-Item "$App\Aristo.exe").VersionInfo.ProductVersion }
 
 New-Item -ItemType Directory -Force $Work | Out-Null
@@ -73,6 +76,8 @@ New-Item -ItemType Directory -Force "$oldDocs\נהלים\משנה" | Out-Null
 $before = Get-Tree $oldDocs
 Start-Aristo
 Test-Answer 'old version answers from the document'
+$index = Get-Index "$App\resources"
+Check 'old version wrote a search index' ([bool]$index)
 
 Write-Host "== 2. A document is open in another program: the update must stop and change nothing"
 $lock = [IO.File]::Open("$oldDocs\test.md", 'Open', 'Read', 'None')
@@ -94,12 +99,9 @@ $n = 0
 while ($n++ -lt 60) { try { $docs = Invoke-RestMethod http://127.0.0.1:3001/documents; break } catch { Start-Sleep 2 } }
 Check 'documents are in the data folder, unchanged' ((Get-Tree "$Data\documents") -eq $before)
 Check 'set-aside folder is gone' (-not (Test-Path "$App.documents-*"))
-# The index file is read a moment after the server starts.
-$n = 0
-do { $status = Invoke-RestMethod http://127.0.0.1:3001/embeddings/status; Start-Sleep 2 } while ($status.status -ne 'fresh' -and $n++ -lt 30)
-Write-Host "index status after the update: $($status | ConvertTo-Json -Compress)"
-Check 'search index was kept' ($status.status -eq 'fresh')
 Test-Answer 'new version answers from the document'
+# The app writes the index file again only when it has to build the index from zero.
+Check 'search index was kept and is used' ((Get-Index $Data) -eq $index)
 
 Write-Host "== 4. The same version again, with one more file in the old documents folder"
 New-Item -ItemType Directory -Force $oldDocs | Out-Null
