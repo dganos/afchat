@@ -28,7 +28,8 @@
   'cuda-13.5', or 'none' (CPU-only).
 
 .PARAMETER LlamaTag
-  Optional pinned ggml-org/llama.cpp release tag (e.g. 'b13712'). When empty,
+  ggml-org/llama.cpp release tag. The default is the one that was tested on a graphics
+  card with Aristo 1.2.2; test on a graphics card again when you change it. When empty,
   resolves the latest b-numbered release from GitHub.
 
 .PARAMETER SplitSizeMB
@@ -49,7 +50,7 @@ param(
                        # built by scripts/package-model-assets.py.
   [switch]$Portable,   # Build portable app+models zips instead of an NSIS installer
   [ValidateSet('none', 'cuda-12.4', 'cuda-13.5')] [string]$Cuda = 'cuda-12.4',
-  [string]$LlamaTag = '',
+  [string]$LlamaTag = 'b13842',
   [string]$PythonVersion = '3.12.10',
   [int]$SplitSizeMB = 1900
 )

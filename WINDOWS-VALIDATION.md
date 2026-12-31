@@ -10,6 +10,7 @@ no Visual C++ runtime, no Node.js.
 |---|---|
 | App logic, model discovery, SHA-256 assembly, crash reporting | `Tests` workflow, `node --test api/*.test.js` |
 | Model placement by the installer script (PowerShell 5.1 and 7) | `Tests` workflow, `scripts/restore-halbana.test.ps1` |
+| Update from 1.2.1 and 1.2.2 keeps documents and index; an open document stops the update | `Update test` workflow, `scripts/upgrade.test.ps1` |
 | Published installer: install, load `q4gpu.dll`, answer with `gemma-4-e4b` on the CPU | `Installer smoke test` workflow |
 
 The cloud machine has no graphics card, so `qwen4-35b-a3b` needs the manual test below.
